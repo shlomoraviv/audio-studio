@@ -53,6 +53,19 @@ echo "🎚  פורמט: $FMT @ ${QUALITY}k"
 # ואחריהם ברירת המחדל. אפשר לדרוס מבחוץ דרך YTDLP_CLIENTS (נוח לניסויים).
 if [ -n "${YTDLP_CLIENTS:-}" ]; then
   IFS=',' read -r -a STRATEGIES <<< "$YTDLP_CLIENTS"
+elif [ -n "${POT_BASEURL:-}" ]; then
+  # יש ספק PO Token — אפשר להשתמש בלקוחות המודרניים שדורשים אותו.
+  # זה המסלול שמאפשר לעבוד מכתובת IP של שרת (datacenter).
+  STRATEGIES=(
+    "mweb,tv,web_safari"
+    "tv,web_safari"
+    "web_safari"
+    "mweb"
+    "tv_embedded"
+    "android_vr"
+    "android"
+    "default"
+  )
 else
   STRATEGIES=(
     "android_vr"
@@ -65,6 +78,17 @@ else
     "web"
     "default"
   )
+fi
+
+POT_ARGS=()
+if [ -n "${POT_BASEURL:-}" ]; then
+  # בדיקת זמינות ברמת ה-TCP — לא תלויה בגרסה של השרת
+  if python3 -c 'import socket,sys,urllib.parse as u; p=u.urlparse(sys.argv[1]); socket.create_connection((p.hostname,p.port or 80),timeout=8).close()' "$POT_BASEURL" >/dev/null 2>&1; then
+    echo "🔑 ספק PO Token זמין ב-$POT_BASEURL"
+    POT_ARGS=(--extractor-args "youtubepot-bgutilhttp:base_url=$POT_BASEURL")
+  else
+    echo "⚠️  ספק PO Token לא זמין — ממשיכים בלעדיו"
+  fi
 fi
 
 LAST_ERR=""
@@ -90,6 +114,9 @@ for S in "${STRATEGIES[@]}"; do
   )
   if [ "$S" != "default" ]; then
     ARGS+=(--extractor-args "youtube:player_client=$S")
+  fi
+  if [ ${#POT_ARGS[@]} -gt 0 ]; then
+    ARGS+=("${POT_ARGS[@]}")
   fi
 
   LOG="$(mktemp)"

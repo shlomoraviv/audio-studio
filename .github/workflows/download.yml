@@ -67,7 +67,30 @@ jobs:
           echo "yt-dlp:  $(yt-dlp --version)"
           echo "ffmpeg:  $(ffmpeg -version | head -1)"
 
+      - name: התקנת Node (עבור ספק PO Token)
+        uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+
+      # ספק PO Token: הדרך התקנית של yt-dlp מול כתובות IP של שרתים.
+      # הוא לא מבטיח הצלחה, ולכן כשל בו לא מפיל את הריצה.
+      - name: הקמת ספק PO Token
+        continue-on-error: true
+        run: |
+          set -euo pipefail
+          git clone --depth 1 \
+            https://github.com/Brainicism/bgutil-ytdlp-pot-provider.git /tmp/pot
+          cd /tmp/pot/server
+          npm install --no-audit --no-fund
+          npx tsc
+          nohup node build/main.js --port 4416 >/tmp/pot.log 2>&1 &
+          sleep 5
+          echo "--- לוג הספק ---"
+          tail -n 15 /tmp/pot.log || true
+
       - name: הורדת השמע
+        env:
+          POT_BASEURL: "http://127.0.0.1:4416"
         run: |
           bash scripts/gh_fetch.sh \
             "${{ inputs.url }}" \
