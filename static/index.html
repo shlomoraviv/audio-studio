@@ -191,6 +191,42 @@
         <span class="switch-label">עבור אוטומטית למצב מרוחק כשהרשת מסוננת</span>
       </label>
 
+      <div class="divider"><span>סוכן GitHub — מומלץ</span></div>
+      <p class="hint">
+        ההורדה מתבצעת במכונה של GitHub: רשת נקייה, ומכונה שלא "נרדמת"
+        ולא דורשת המתנה. זו הדרך המומלצת כשהרשת המקומית מסוננת.
+      </p>
+
+      <label class="switch">
+        <input type="checkbox" id="setGhEnabled">
+        <span class="switch-track"><span class="switch-thumb"></span></span>
+        <span class="switch-label">הפעל סוכן GitHub</span>
+      </label>
+
+      <div class="field">
+        <label for="setGhRepo">מאגר</label>
+        <input id="setGhRepo" type="text" placeholder="owner/audio-studio" spellcheck="false" dir="ltr">
+      </div>
+
+      <div class="field">
+        <label for="setGhToken">טוקן GitHub</label>
+        <input id="setGhToken" type="password" placeholder="ghp_… / github_pat_…">
+        <p class="hint">נשמר רק במחשב שלך. דרושות הרשאות <code>repo</code> ו-<code>workflow</code>.</p>
+      </div>
+
+      <div class="row-actions">
+        <button class="ghost-btn" id="ghDiscover">השתמש בחשבון gh המחובר</button>
+        <button class="ghost-btn" id="ghTest">בדוק חיבור</button>
+      </div>
+      <div id="ghStatus" class="gh-status"></div>
+
+      <p class="hint">
+        ⚠️ יוטיוב דורשת אימות אנושי מכתובות IP של שרתים. כדי שההורדה תעבוד
+        יש להוסיף למאגר סוד בשם <code>YT_COOKIES</code> עם קובץ קוקיז של
+        דפדפן מחובר (הסבר מלא בקובץ <code>README</code>). בלי הסוד הזה
+        הסוכן יחזיר שגיאה מוסברת במקום קובץ.
+      </p>
+
       <div class="divider"><span>מתקדם</span></div>
       <div class="field">
         <label for="setCookieFile">קובץ cookies (אופציונלי)</label>

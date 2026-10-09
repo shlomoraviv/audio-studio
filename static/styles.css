@@ -387,6 +387,35 @@ html[data-theme="light"] .ic-moon { display: block; }
 .hint { margin: 7px 0 0; font-size: .77rem; color: var(--text-faint); line-height: 1.6; }
 .hint code, .field code { background: var(--border); padding: 1px 6px; border-radius: 5px; direction: ltr; display: inline-block; }
 
+/* ---- שורת כפתורים וכסטטוס בתוך חלון ההגדרות ---- */
+.row-actions {
+  display: flex;
+  gap: 8px;
+  margin: 4px 0 10px;
+  flex-wrap: wrap;
+}
+
+.row-actions .ghost-btn { flex: 1 1 auto; }
+
+.gh-status {
+  font-size: 13px;
+  line-height: 1.6;
+  border-radius: 10px;
+  padding: 0;
+  white-space: pre-wrap;
+  word-break: break-word;
+}
+
+.gh-status:not(:empty) {
+  padding: 10px 12px;
+  margin-bottom: 10px;
+  border: 1px solid var(--border);
+  background: var(--surface-2, rgba(127, 127, 127, 0.08));
+}
+
+.gh-status.ok { border-color: #2f9e6b; color: #2f9e6b; }
+.gh-status.err { border-color: #d9534f; color: #d9534f; }
+
 .divider { display: flex; align-items: center; gap: 13px; margin: 24px 0 16px; color: var(--text-faint); font-size: .76rem; font-weight: 700; }
 .divider::before, .divider::after { content: ""; flex: 1; height: 1px; background: var(--border); }
 

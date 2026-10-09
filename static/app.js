@@ -111,11 +111,15 @@ function initSettings() {
       remote_enabled: $("#setRemoteEnabled").checked,
       remote_url: $("#setRemoteUrl").value.trim(),
       auto_switch_remote: $("#setAutoRemote").checked,
+      gh_enabled: $("#setGhEnabled").checked,
+      gh_repo: $("#setGhRepo").value.trim(),
       cookie_file: $("#setCookieFile").value.trim(),
       proxy: $("#setProxy").value.trim(),
     };
     const token = $("#setRemoteToken").value.trim();
     if (token) payload.remote_token = token;
+    const ghToken = $("#setGhToken").value.trim();
+    if (ghToken) payload.gh_token = ghToken;
 
     const res = await api("/api/settings", { method: "POST", body: JSON.stringify(payload) });
     if (res.ok) {
@@ -127,16 +131,73 @@ function initSettings() {
       toast(res.error || "שמירה נכשלה", "err");
     }
   });
+
+  // קריאת פרטי החשבון מ-gh CLI המקומי — רק בלחיצה מפורשת
+  $("#ghDiscover").addEventListener("click", async () => {
+    setGhStatus("קורא את פרטי החשבון מ-gh CLI…", "");
+    const res = await api("/api/gh/discover", { method: "POST" });
+    if (res.ok) {
+      $("#setGhEnabled").checked = true;
+      if (res.repo) $("#setGhRepo").value = res.repo;
+      $("#setGhToken").value = "";
+      setGhStatus(
+        `נמצא חשבון: ${res.login || "?"}\nמאגר: ${res.repo || "לא נבחר"}\n` +
+        `הטוקן נשמר מקומית ולא נשלח לדפדפן.`, "ok");
+      await loadConfig();
+    } else {
+      setGhStatus(res.error || "לא הצלחתי לקרוא את החשבון", "err");
+    }
+  });
+
+  $("#ghTest").addEventListener("click", async () => {
+    setGhStatus("בודק את החיבור ל-GitHub…", "");
+    const repo = $("#setGhRepo").value.trim();
+    const token = $("#setGhToken").value.trim();
+    // שומרים קודם, כדי שהבדיקה תרוץ על מה שמופיע בשדות
+    await api("/api/settings", {
+      method: "POST",
+      body: JSON.stringify({
+        gh_repo: repo,
+        gh_enabled: $("#setGhEnabled").checked,
+        ...(token ? { gh_token: token } : {}),
+      }),
+    });
+    const res = await api("/api/gh/status");
+    if (res.ok) {
+      setGhStatus(
+        `החיבור תקין ✅\nמאגר: ${res.repo}${res.private ? " (פרטי)" : ""}\n` +
+        `workflow: ${res.workflow} — ${res.workflow_state || "?"}` +
+        (state.config?.has_gh_token ? "\nטוקן: שמור" : ""),
+        "ok");
+    } else {
+      setGhStatus(res.error || "החיבור נכשל", "err");
+    }
+  });
+}
+
+function setGhStatus(text, kind) {
+  const el = $("#ghStatus");
+  el.className = "gh-status" + (kind ? " " + kind : "");
+  el.textContent = text;
 }
 
 function fillSettings() {
   const s = state.config?.settings || {};
+  const gh = state.config?.gh || {};
   $("#setRemoteEnabled").checked = !!s.remote_enabled;
   $("#setRemoteUrl").value = s.remote_url || "";
   $("#setAutoRemote").checked = s.auto_switch_remote !== false;
   $("#setCookieFile").value = s.cookie_file || "";
   $("#setProxy").value = s.proxy || "";
   $("#setRemoteToken").value = "";
+  $("#setGhEnabled").checked = !!gh.enabled;
+  $("#setGhRepo").value = gh.repo || "";
+  $("#setGhToken").value = "";
+  setGhStatus(
+    state.config?.has_gh_token
+      ? "טוקן GitHub שמור במחשב הזה. אם תשאיר את השדה ריק הוא יישמר כפי שהוא."
+      : "",
+    state.config?.has_gh_token ? "ok" : "");
 }
 
 /* --------------------------------------------------------- הגדרות כלליות */
@@ -333,7 +394,8 @@ async function startDownload() {
   }
 
   addJob(res.job);
-  toast(`ההורדה נוספה לתור (${res.job.mode === "remote" ? "מצב מרוחק" : "מצב מקומי"})`);
+  const MODE_LABEL = { github: "סוכן GitHub", remote: "סוכן מרוחק", local: "מקומי" };
+  toast(`ההורדה נוספה לתור (${MODE_LABEL[res.job.mode] || res.job.mode})`);
 }
 
 function showErrorBanner(message) {
@@ -382,9 +444,11 @@ function renderQueue() {
 function jobCard(job) {
   const active = job.state === "running" || job.state === "queued";
   const indeterminate = active && (!job.percent || job.percent <= 0);
-  const badgeMode = job.mode === "remote"
-    ? `<span class="badge remote">סוכן מרוחק</span>`
-    : `<span class="badge local">מקומי</span>`;
+  const badgeMode = job.mode === "github"
+    ? `<span class="badge remote">סוכן GitHub</span>`
+    : job.mode === "remote"
+      ? `<span class="badge remote">סוכן מרוחק</span>`
+      : `<span class="badge local">מקומי</span>`;
 
   const stateBadge = {
     done: `<span class="badge done">הושלם</span>`,

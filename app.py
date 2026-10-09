@@ -31,6 +31,9 @@ from flask import (  # noqa: E402
 
 from core import extractor, netcheck  # noqa: E402
 from core.agent import RemoteAgent  # noqa: E402
+from core.ghagent import (  # noqa: E402
+    GitHubAgent, GitHubError, parse_repo, slugify_tag,
+)
 from core.jobs import Job, JobManager  # noqa: E402
 
 # ---------------------------------------------------------------------------
@@ -60,11 +63,18 @@ DEFAULT_SETTINGS = {
     "remote_url": "",
     "remote_token": "",
     "auto_switch_remote": True,
+    "gh_enabled": False,
+    "gh_repo": "",
+    "gh_workflow": "download.yml",
+    "gh_token": "",
     "cookie_file": "",
     "proxy": "",
     "default_format": "mp3",
     "default_quality": "192",
 }
+
+# שדות סודיים שאסור לשלוח לדפדפן
+SECRET_KEYS = ("remote_token", "gh_token")
 
 
 def load_settings() -> dict:
@@ -155,8 +165,16 @@ def api_config():
         ],
         "ffmpeg": extractor.ffmpeg_available(),
         "server_mode": IS_SERVER,
-        "settings": {k: v for k, v in settings.items() if k != "remote_token"},
+        "settings": {k: v for k, v in settings.items() if k not in SECRET_KEYS},
         "has_remote_token": bool(settings.get("remote_token")),
+        "has_gh_token": bool(settings.get("gh_token")),
+        "gh": {
+            "enabled": bool(settings.get("gh_enabled")),
+            "repo": settings.get("gh_repo") or "",
+            "workflow": settings.get("gh_workflow") or "download.yml",
+            "ready": bool(settings.get("gh_enabled") and settings.get("gh_token")
+                          and settings.get("gh_repo")),
+        },
         "can_download_locally": report.get("can_download_locally", True),
         "filter_detected": report.get("filter_detected", False),
         "tls": tlsfix.describe(),
@@ -166,11 +184,15 @@ def api_config():
 @app.post("/api/settings")
 def api_settings():
     payload = request.get_json(silent=True) or {}
+    # שדה סודי ריק פירושו "אל תשנה" — כדי ששמירה מהממשק לא תמחק טוקן קיים
+    for key in SECRET_KEYS:
+        if key in payload and not str(payload.get(key) or "").strip():
+            payload.pop(key)
     settings = save_settings(payload)
     _diag_cache["report"] = None  # אילוץ בדיקה מחדש בפעם הבאה
     return jsonify({"ok": True,
                     "settings": {k: v for k, v in settings.items()
-                                 if k != "remote_token"}})
+                                 if k not in SECRET_KEYS}})
 
 
 @app.get("/api/diagnostics")
@@ -256,13 +278,26 @@ def api_thumb():
 # משימות הורדה
 # ---------------------------------------------------------------------------
 
+def _gh_ready(settings: dict) -> bool:
+    return bool(settings.get("gh_enabled") and settings.get("gh_token")
+                and settings.get("gh_repo"))
+
+
 def _resolve_mode(settings: dict) -> str:
-    """מחליט אם ההורדה תרוץ מקומית או בסוכן המרוחק."""
+    """
+    מחליט איפה ההורדה תרוץ.
+
+    הסדר: אם הרשת לא מסוננת — מקומית (הכי מהיר). אם היא מסוננת —
+    מעדיפים את סוכן ה-GitHub, ואם אין כזה, את הסוכן המרוחק הרגיל.
+    """
+    filtered = not current_report().get("can_download_locally", True)
+    # אם המשתמש כיבה את המעבר האוטומטי — מכבדים את הבחירה שלו
+    if not filtered or not settings.get("auto_switch_remote", True):
+        return "local"
+    if _gh_ready(settings):
+        return "github"
     if settings.get("remote_enabled") and settings.get("remote_url"):
-        if settings.get("auto_switch_remote", True):
-            report = current_report()
-            if not report.get("can_download_locally", True):
-                return "remote"
+        return "remote"
     return "local"
 
 
@@ -285,12 +320,21 @@ def api_create_job():
                      "עבור להגדרות והזן את כתובת הסוכן."
         }), 400
 
+    if mode == "github" and not _gh_ready(settings):
+        return jsonify({
+            "error": "מצב GitHub התבקש אבל הסוכן לא מוכן. "
+                     "עבור להגדרות, הפעל את סוכן ה-GitHub ומלא מאגר וטוקן."
+        }), 400
+
     job = jobs.create(url, audio_format, quality, mode=mode)
     jobs.start(
         job,
         cookiefile=settings.get("cookie_file") or None,
         proxy=settings.get("proxy") or None,
-        remote_runner=lambda j, ev: run_remote_job(j, ev, settings),
+        remote_runner=(
+            (lambda j, ev: run_github_job(j, ev, settings)) if mode == "github"
+            else (lambda j, ev: run_remote_job(j, ev, settings))
+        ),
     )
     return jsonify({"ok": True, "job": job.to_dict()})
 
@@ -386,6 +430,185 @@ def _unique_path(path: Path) -> Path:
         if not candidate.exists():
             return candidate
         i += 1
+
+
+# ---------------------------------------------------------------------------
+# סוכן הורדה מבוסס GitHub Actions
+# ---------------------------------------------------------------------------
+
+def run_github_job(job: Job, cancel_event: threading.Event, settings: dict) -> None:
+    """
+    מריץ את ההורדה במכונה של GitHub.
+
+    זה המסלול שעוקף סינון רשת: הריצה מתבצעת ברשת נקייה, והקובץ המוכן
+    חוזר אליך כתוצר של הריצה — בלי שרת שיכול להירדם.
+    """
+    from core.jobs import human_size
+
+    def set_job(**kw):
+        for key, value in kw.items():
+            setattr(job, key, value)
+
+    agent = GitHubAgent(
+        settings.get("gh_token", ""),
+        parse_repo(settings.get("gh_repo", "")),
+        settings.get("gh_workflow") or "download.yml",
+    )
+
+    try:
+        set_job(phase="connecting", message="מתחבר לסוכן ה-GitHub…")
+        health = agent.health()
+        if not health.get("ok"):
+            raise RuntimeError("סוכן ה-GitHub אינו זמין: "
+                               + str(health.get("error") or "אין תשובה"))
+
+        # חילוץ מקומי של פרטי הסרטון. זה עובד גם כשהרשת מסוננת, כי הנתונים
+        # מגיעים מ-youtubei שמסנן התוכן לא חוסם — וכך המשתמש רואה מיד את
+        # הכותרת והתמונה, וזוכה גם לזיהוי מהיר אם הקישור שגוי.
+        info = None
+        try:
+            info = extractor.extract_info(
+                job.url, OUTPUT_DIR,
+                cookiefile=settings.get("cookie_file") or None,
+                proxy=settings.get("proxy") or None,
+            )
+            set_job(title=info.title, uploader=info.uploader,
+                    duration=info.duration, thumbnail=info.thumbnail,
+                    video_id=info.video_id, client_used=info.client_used)
+        except Exception as exc:  # noqa: BLE001
+            set_job(message=f"לא הצלחתי לקרוא את פרטי הסרטון ({exc}). ממשיך בכל זאת.")
+
+        tag = slugify_tag(info.video_id if info else "")
+        set_job(remote_job_id=tag, phase="dispatching",
+                message="מעביר את ההורדה לסוכן ברשת נקייה…")
+        agent.dispatch(job.url, job.audio_format, job.audio_quality, tag)
+
+        deadline = time.time() + 3600
+        while time.time() < deadline:
+            if cancel_event.is_set():
+                agent.cancel_run()
+                set_job(state="cancelled", phase="cancelled",
+                        message="ההורדה בוטלה", finished_at=time.time())
+                return
+
+            st = agent.status(tag)
+            if not st.ok:
+                time.sleep(1.5)
+                continue
+
+            set_job(
+                state="running" if st.state in ("queued", "running") else st.state,
+                phase=st.phase or job.phase,
+                percent=st.percent,
+                message=st.message or job.message,
+                filesize=st.filesize or job.filesize,
+            )
+
+            if st.state == "error":
+                set_job(state="error", phase="error",
+                        error=st.error or "שגיאה בסוכן ה-GitHub",
+                        finished_at=time.time(), message="ההורדה נכשלה")
+                return
+
+            if st.state == "done":
+                set_job(phase="transferring", percent=100.0,
+                        message="מוריד את הקובץ המוכן מהסוכן…")
+                path, meta = agent.fetch_result(tag, OUTPUT_DIR)
+                set_job(
+                    state="done", phase="done", percent=100.0,
+                    filename=path.name, filepath=str(path),
+                    filesize=path.stat().st_size,
+                    title=meta.get("title") or st.title or job.title,
+                    uploader=meta.get("uploader") or st.uploader or job.uploader,
+                    duration=int(meta.get("duration") or st.duration or job.duration),
+                    finished_at=time.time(), error=None,
+                    message=f"הקובץ נשמר אצלך במחשב ({human_size(path.stat().st_size)})",
+                )
+                return
+
+            time.sleep(2.0)
+
+        set_job(state="error", phase="error",
+                error="פסק זמן בהמתנה לסוכן ה-GitHub",
+                finished_at=time.time(), message="ההורדה נכשלה")
+    except GitHubError as exc:
+        set_job(state="error", phase="error", error=str(exc),
+                finished_at=time.time(), message="ההורדה נכשלה")
+    except Exception as exc:  # noqa: BLE001
+        set_job(state="error", phase="error",
+                error=f"כשל במצב GitHub: {type(exc).__name__}: {exc}",
+                finished_at=time.time(), message="ההורדה נכשלה")
+
+
+def _run_gh(args: list[str], timeout: int = 25):
+    """מריץ פקודת gh מקומית. משמש רק לקריאת פרטי החשבון המחובר."""
+    import shutil
+    import subprocess
+
+    exe = shutil.which("gh") or "gh"
+    try:
+        proc = subprocess.run([exe, *args], capture_output=True, text=True,
+                              timeout=timeout)
+    except Exception as exc:  # noqa: BLE001
+        return None, f"{type(exc).__name__}: {exc}"
+    if proc.returncode != 0:
+        return None, (proc.stderr or proc.stdout or "").strip()[:300]
+    return proc.stdout.strip(), ""
+
+
+@app.get("/api/gh/status")
+def api_gh_status():
+    """בודק שהמאגר, הטוקן וקובץ ה-workflow תקינים."""
+    settings = load_settings()
+    if not settings.get("gh_repo"):
+        return jsonify({"ok": False, "error": "לא הוגדר מאגר GitHub."})
+    if not settings.get("gh_token"):
+        return jsonify({"ok": False, "error": "לא הוגדר טוקן של GitHub."})
+    agent = GitHubAgent(settings["gh_token"], parse_repo(settings["gh_repo"]),
+                        settings.get("gh_workflow") or "download.yml")
+    return jsonify(agent.health())
+
+
+@app.post("/api/gh/discover")
+def api_gh_discover():
+    """
+    קורא את פרטי החשבון מ-gh CLI שכבר מחובר במחשב.
+
+    זה קורה רק בלחיצה מפורשת של המשתמש בממשק. הטוקן נשמר בקובץ ההגדרות
+    המקומי (שמוחרג מ-Git) ולעולם לא נשלח בחזרה לדפדפן.
+    """
+    token, err = _run_gh(["auth", "token"])
+    if not token:
+        return jsonify({
+            "ok": False,
+            "error": "לא הצלחתי לקרוא טוקן מ-gh CLI. "
+                     "הרץ במסוף: gh auth login " + (err or ""),
+        }), 200
+
+    login = (_run_gh(["api", "user", "--jq", ".login"])[0] or "")
+    repos_raw = _run_gh(["repo", "list", "--limit", "100",
+                         "--json", "nameWithOwner"])[0] or "[]"
+    try:
+        repos = [r["nameWithOwner"] for r in json.loads(repos_raw)]
+    except Exception:  # noqa: BLE001
+        repos = []
+
+    payload: dict = {"gh_enabled": True, "gh_token": token}
+    if not load_settings().get("gh_repo") and repos:
+        preferred = next(
+            (c for c in repos if c.split("/")[-1].rstrip(".") == "audio-studio"),
+            "",
+        )
+        payload["gh_repo"] = preferred or repos[0]
+
+    settings = save_settings(payload)
+    return jsonify({
+        "ok": True,
+        "login": login,
+        "repo": settings.get("gh_repo") or "",
+        "repos": repos[:30],
+        "token_saved": True,
+    })
 
 
 @app.get("/api/jobs")

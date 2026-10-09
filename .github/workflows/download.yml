@@ -72,30 +72,28 @@ jobs:
           echo "yt-dlp:  $(yt-dlp --version)"
           echo "ffmpeg:  $(ffmpeg -version | head -1)"
 
-      - name: התקנת Node (עבור ספק PO Token)
-        uses: actions/setup-node@v4
-        with:
-          node-version: "22"
-
-      # ספק PO Token: הדרך התקנית של yt-dlp מול כתובות IP של שרתים.
-      # הוא לא מבטיח הצלחה, ולכן כשל בו לא מפיל את הריצה.
-      - name: הקמת ספק PO Token
-        continue-on-error: true
+      # מכונות של GitHub הן כתובות IP של שרתים, ויוטיוב דורשת מהן אימות
+      # אנושי ("Sign in to confirm you're not a bot"). הפתרון התקני של yt-dlp
+      # למצב כזה הוא קוקיז של דפדפן מחובר.
+      #
+      # כדי להפעיל: צור במאגר סוד בשם YT_COOKIES (Settings -> Secrets and
+      # variables -> Actions) והדבק לתוכו קובץ cookies בפורמט Netscape.
+      # בלי הסוד הזה הריצה תחזיר שגיאה מוסברת במקום קובץ.
+      #
+      # שים לב: אין לשלוח לאנשים אחרים את תוכן הקוקיז — הן מאפשרות גישה
+      # לחשבון גוגל שלך.
+      - name: הכנת קוקיז מהסוד (אם הוגדר)
+        env:
+          YT_COOKIES: ${{ secrets.YT_COOKIES }}
         run: |
-          set -euo pipefail
-          git clone --depth 1 \
-            https://github.com/Brainicism/bgutil-ytdlp-pot-provider.git /tmp/pot
-          cd /tmp/pot/server
-          npm install --no-audit --no-fund
-          npx tsc
-          nohup node build/main.js --port 4416 >/tmp/pot.log 2>&1 &
-          sleep 5
-          echo "--- לוג הספק ---"
-          tail -n 15 /tmp/pot.log || true
+          if [ -n "${YT_COOKIES:-}" ]; then
+            printf '%s\n' "$YT_COOKIES" > cookies.txt
+            echo "🍪 נטענו קוקיז מהסוד YT_COOKIES"
+          else
+            echo "ℹ️  לא הוגדר סוד YT_COOKIES — הריצה תנסה בלי קוקיז"
+          fi
 
       - name: הורדת השמע
-        env:
-          POT_BASEURL: "http://127.0.0.1:4416"
         run: |
           bash scripts/gh_fetch.sh \
             "${{ inputs.url }}" \
