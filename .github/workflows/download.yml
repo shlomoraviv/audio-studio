@@ -58,11 +58,16 @@ jobs:
         with:
           python-version: "3.12"
 
-      - name: התקנת yt-dlp ו-ffmpeg
+      # ffmpeg מותקן מראש על המכונות של GitHub, ולכן מתקינים אותו רק
+      # אם באמת חסר — התקנה מיותרת מוסיפה דקות שלמות להמתנה.
+      - name: הכנת yt-dlp ו-ffmpeg
         run: |
           set -euo pipefail
-          sudo apt-get update -qq
-          sudo apt-get install -y -qq ffmpeg
+          if ! command -v ffmpeg >/dev/null 2>&1; then
+            echo "ffmpeg חסר — מתקין"
+            sudo apt-get update -qq
+            sudo apt-get install -y -qq ffmpeg
+          fi
           python -m pip install --quiet --upgrade pip yt-dlp
           echo "yt-dlp:  $(yt-dlp --version)"
           echo "ffmpeg:  $(ffmpeg -version | head -1)"
