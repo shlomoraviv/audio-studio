@@ -50,8 +50,22 @@ echo "🎬 מזהה הסרטון: $VID"
 echo "🎚  פורמט: $FMT @ ${QUALITY}k"
 
 # סדר הניסיונות: קודם הלקוחות שעובדים הכי טוב מרשת של שרת,
-# ואחריהם ברירת המחדל. הסדר הזה נקבע מניסוי בפועל.
-STRATEGIES=("tv,web_safari" "web_safari,tv" "android,web" "ios" "mweb" "default")
+# ואחריהם ברירת המחדל. אפשר לדרוס מבחוץ דרך YTDLP_CLIENTS (נוח לניסויים).
+if [ -n "${YTDLP_CLIENTS:-}" ]; then
+  IFS=',' read -r -a STRATEGIES <<< "$YTDLP_CLIENTS"
+else
+  STRATEGIES=(
+    "android_vr"
+    "tv_embedded"
+    "web_embedded"
+    "android_vr,web_safari"
+    "tv,web_safari"
+    "ios"
+    "mweb"
+    "web"
+    "default"
+  )
+fi
 
 LAST_ERR=""
 FOUND=""
