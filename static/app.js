@@ -254,15 +254,25 @@ function renderBanner() {
 
   if (cfg.filter_detected) {
     const remoteReady = cfg.settings?.remote_enabled && cfg.settings?.remote_url;
+    const ghReady = !!cfg.gh?.ready;
+    let advice;
+    if (ghReady) {
+      advice = "סוכן ה-GitHub מוגדר — ההורדות יעברו אליו אוטומטית.";
+    } else if (remoteReady) {
+      advice = "הסוכן המרוחק מוגדר — ההורדות יעברו אליו אוטומטית.";
+    } else if (cfg.has_gh_token && cfg.gh?.repo) {
+      advice = "כמעט מוכן: הפעל את סוכן ה-GitHub בהגדרות.";
+    } else {
+      advice = "כדי לעקוף את זה, הפעל בהגדרות את סוכן ה-GitHub — " +
+               "הוא לא ״נרדם״ כמו שרת חינמי. (לחלופין: חבר את המחשב לרשת אחרת.)";
+    }
     banner.className = "banner warn";
     banner.innerHTML = `
       <span class="banner-ic">🛡️</span>
       <div>
         <h4>זוהה מסנן תוכן ברשת שלך</h4>
         <p>הרשת מחליפה את המדיה של יוטיוב, ולכן הורדה ישירה תחזיר קובץ ריק.
-           ${remoteReady
-              ? "הסוכן המרוחק מוגדר — ההורדות יעברו אליו אוטומטית."
-              : "כדי לעקוף את זה, פרוס את האתר ב-Render והגדר אותו כסוכן מרוחק."}</p>
+           ${advice}</p>
       </div>`;
     banner.classList.remove("hidden");
     return;
