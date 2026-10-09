@@ -40,6 +40,22 @@ MEDIA_SUFFIXES = (".mp3", ".m4a", ".opus", ".wav", ".flac", ".ogg", ".webm",
 _REDIRECT_CODES = (301, 302, 303, 307, 308)
 
 
+class _NoRedirect(urllib.request.HTTPRedirectHandler):
+    """
+    מונע מ-urllib לעקוב אחרי הפניות מעצמו.
+
+    בלי זה, ההורדה של תוצר הריצה נשלחת לאחסון של GitHub *יחד עם* הטוקן,
+    והאחסון דוחה אותה (401). לכן קוראים את כתובת ההפניה ומבקשים בלעדיו.
+    """
+
+    def redirect_request(self, req, fp, code, msg, headers, newurl):  # noqa: D102
+        return None
+
+
+def _no_redirect_opener() -> urllib.request.OpenerDirector:
+    return urllib.request.build_opener(_NoRedirect)
+
+
 class GitHubError(RuntimeError):
     """שגיאה מוסברת מול GitHub."""
 
@@ -288,18 +304,28 @@ class GitHubAgent:
         url = f"{API}/repos/{self.repo}/actions/artifacts/{artifact_id}/zip"
         req = self._open(url, accept="application/vnd.github+json")
         try:
-            with urllib.request.urlopen(req, timeout=self.timeout) as resp:
+            # עוקבים אחרי ההפניה ידנית — ולא שולחים לשם את הטוקן
+            with _no_redirect_opener().open(req, timeout=self.timeout) as resp:
                 return resp.read()
         except urllib.error.HTTPError as exc:
             if exc.code in _REDIRECT_CODES:
                 location = exc.headers.get("Location")
                 if not location:
                     raise GitHubError("GitHub לא סיפק כתובת להורדת התוצאה.") from exc
-                # הכתובת חתומה — אסור לשלוח איתה את הטוקן
+                # הכתובת חתומה לזמן קצר — בלי כותרת הרשאה
                 plain = urllib.request.Request(
                     location, headers={"User-Agent": "AudioStudio/1.0"})
-                with urllib.request.urlopen(plain, timeout=300) as resp:
-                    return resp.read()
+                try:
+                    with urllib.request.urlopen(plain, timeout=300) as resp:
+                        return resp.read()
+                except urllib.error.HTTPError as inner:
+                    raise GitHubError(
+                        f"הורדת התוצר מהאחסון נכשלה ({inner.code}).") from inner
+                except urllib.error.URLError as inner:
+                    raise GitHubError(
+                        f"הורדת התוצר נכשלה: {inner.reason}") from inner
+            if exc.code == 404:
+                raise GitHubError("התוצר של הריצה עוד לא מוכן ב-GitHub.") from exc
             raise GitHubError(f"הורדת התוצאה נכשלה ({exc.code}).") from exc
         except urllib.error.URLError as exc:
             raise GitHubError(f"הורדת התוצאה נכשלה: {exc.reason}") from exc

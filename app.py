@@ -20,6 +20,7 @@ import json  # noqa: E402
 import os  # noqa: E402
 import queue  # noqa: E402
 import re  # noqa: E402
+import sys  # noqa: E402
 import threading  # noqa: E402
 import time  # noqa: E402
 from pathlib import Path  # noqa: E402
@@ -616,6 +617,14 @@ def api_list_jobs():
     return jsonify({"jobs": [j.to_dict() for j in jobs.all()]})
 
 
+@app.get("/api/jobs/<job_id>")
+def api_get_job(job_id: str):
+    job = jobs.get(job_id)
+    if not job:
+        return jsonify({"error": "משימה לא נמצאה"}), 404
+    return jsonify(job.to_dict())
+
+
 @app.get("/api/jobs/<job_id>/events")
 def api_job_events(job_id: str):
     """זרם התקדמות חי (Server-Sent Events)."""
@@ -821,7 +830,22 @@ def agent_network():
 # ---------------------------------------------------------------------------
 
 def main() -> None:
-    port = int(os.environ.get("PORT", "8899"))
+    # כשמפנים את הפלט לקובץ, Windows בוחר קידוד לפי שפת המערכת (למשל
+    # cp1255) וההדפסה של תווי העיצוב קורסת. לכן קובעים UTF-8 מפורשות.
+    for stream in (sys.stdout, sys.stderr):
+        try:
+            stream.reconfigure(encoding="utf-8", errors="replace")
+        except Exception:  # noqa: BLE001
+            pass
+
+    # PORT=0 (שקורה בסביבות מסוימות) גורם לבחירת פורט אקראי — ואז אי אפשר
+    # לדעת לאן להתחבר. במקרה כזה חוזרים לברירת המחדל.
+    try:
+        port = int(os.environ.get("PORT") or 8899)
+    except ValueError:
+        port = 8899
+    if port <= 0:
+        port = 8899
     host = os.environ.get("HOST", "127.0.0.1")
     banner = f"""
 ╔══════════════════════════════════════════════════════════════╗

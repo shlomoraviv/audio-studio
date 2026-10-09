@@ -166,7 +166,9 @@ class JobManager:
                 self._update(job, state="running", phase="analyzing",
                              message="מחלץ את פרטי הסרטון…")
 
-                if job.mode == "remote" and remote_runner:
+                # כל מצב שאינו מקומי עובר לסוכן. הבדיקה היא על המצב ולא
+                # על סוג הסוכן, כדי שמצב חדש לא יפול בטעות למסלול המקומי.
+                if remote_runner is not None and job.mode in ("remote", "github"):
                     remote_runner(job, cancel_event)
                     return
 

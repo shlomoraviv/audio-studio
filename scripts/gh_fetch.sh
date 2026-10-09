@@ -132,7 +132,13 @@ for S in "${STRATEGIES[@]}"; do
   rm -f "$LOG"
 done
 
+# אם הסיבה היא דרישת האימות של יוטיוב מול כתובות IP של שרתים,
+# מחזירים הודעה שאפשר לפעול לפיה במקום סתם "נכשל".
 if [ -z "$FOUND" ]; then
+  if printf '%s' "$LAST_ERR" | grep -qiE \
+      "not a bot|LOGIN_REQUIRED|Sign in to confirm|cookies"; then
+    fail "יוטיוב דורשת אימות אנושי מכתובות IP של שרתים. כדי שהסוכן יעבוד יש להוסיף למאגר סוד בשם YT_COOKIES עם קובץ קוקיז של דפדפן מחובר ליוטיוב, ואז להריץ שוב." "$LAST_ERR"
+  fi
   fail "כל שיטות החילוץ נכשלו מול יוטיוב." "$LAST_ERR"
 fi
 
