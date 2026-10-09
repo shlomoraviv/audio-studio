@@ -1,0 +1,20 @@
+# סופי שורה: קבצי shell וקונפיגורציה חייבים LF כדי לרוץ ב-Linux
+# (בלי זה סקריפט ההורדה ב-GitHub Actions נשבר בגלל \r)
+* text=auto eol=lf
+
+*.sh   text eol=lf
+*.yml  text eol=lf
+*.yaml text eol=lf
+*.py   text eol=lf
+
+# קבצי Windows נשארים CRLF
+*.bat  text eol=crlf
+*.cmd  text eol=crlf
+
+# קבצים בינאריים
+*.png  binary
+*.jpg  binary
+*.jpeg binary
+*.mp3  binary
+*.m4a  binary
+*.ico  binary

@@ -1,0 +1,23 @@
+# סביבת עבודה
+.venv/
+__pycache__/
+*.py[cod]
+.pytest_cache/
+
+# קבצים שנוצרים בזמן ריצה
+downloads/
+_test_dl/
+_test_dl2/
+server.log
+*.part
+*.ytdl
+
+# הגדרות מקומיות וסודות – לא נכנסים למאגר!
+settings.json
+cookies.txt
+*.cookies
+.env
+
+# מערכת
+.DS_Store
+Thumbs.db

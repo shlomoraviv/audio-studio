@@ -1,0 +1,25 @@
+# ==========================================================================
+# Render Blueprint — פריסה בלחיצה אחת של סוכן ההורדה המרוחק
+#
+# 1. דחוף את הפרויקט ל-GitHub
+# 2. ב-Render:  New +  ->  Blueprint  ->  בחר את המאגר
+# 3. Render יקרא את הקובץ הזה ויבנה את האתר אוטומטית
+# ==========================================================================
+services:
+  - type: web
+    name: audio-studio-agent
+    runtime: docker
+    dockerfilePath: ./Dockerfile
+    plan: free
+    region: frankfurt          # הקרוב ביותר לישראל
+    healthCheckPath: /api/agent/health
+    autoDeploy: true
+    envVars:
+      - key: SERVER_MODE
+        value: "1"
+      # טוקן אבטחה – Render ייצור ערך אקראי חזק.
+      # את אותו ערך מזינים בחלון ההגדרות של האתר המקומי.
+      - key: AGENT_TOKEN
+        generateValue: true
+      - key: PYTHONUNBUFFERED
+        value: "1"

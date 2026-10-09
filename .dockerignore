@@ -1,0 +1,14 @@
+.venv/
+__pycache__/
+*.py[cod]
+downloads/
+_test_dl/
+_test_dl2/
+server.log
+.git/
+.gitignore
+README.md
+settings.json
+cookies.txt
+.DS_Store
+Thumbs.db

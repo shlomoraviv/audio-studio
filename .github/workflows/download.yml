@@ -1,0 +1,88 @@
+# ---------------------------------------------------------------------------
+# סוכן ההורדה המרוחק.
+#
+# למה זה קיים: הרשת של המשתמש מסוננת (Netspark/אתרוג), והמסנן מחליף את
+# קובץ השמע בקליפ דמה. הריצה הזו מתבצעת בשרת של GitHub — רשת נקייה —
+# והקובץ האמיתי חוזר אל המחשב של המשתמש.
+#
+# היתרון על פני Render חינמי: אין "הירדמות" ואין זמן עלייה (cold start);
+# כל ריצה מתחילה מיד, והמכסה החינמית מספיקה לאלפי הורדות בחודש.
+#
+# האתר קורא ל-workflow הזה דרך ה-API, ולכן שם הריצה חייב להכיל את התגית
+# כדי שאפשר יהיה לזהות בדיוק את הריצה של הבקשה.
+# ---------------------------------------------------------------------------
+name: audio-fetch
+
+run-name: "audio:${{ inputs.tag }}"
+
+on:
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "מזהה ייחודי לבקשה (האתר מייצר אותו)"
+        required: true
+        type: string
+      url:
+        description: "קישור יוטיוב"
+        required: true
+        type: string
+      audio_format:
+        description: "mp3 / m4a / opus / wav / flac"
+        required: false
+        default: mp3
+        type: string
+      audio_quality:
+        description: "איכות ב-kbps"
+        required: false
+        default: "192"
+        type: string
+
+permissions:
+  contents: read
+
+concurrency:
+  group: audio-${{ inputs.tag }}
+  cancel-in-progress: false
+
+jobs:
+  fetch:
+    name: הורדת שמע
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+    steps:
+      - name: משיכת הקוד
+        uses: actions/checkout@v4
+
+      - name: התקנת Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: התקנת yt-dlp ו-ffmpeg
+        run: |
+          set -euo pipefail
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq ffmpeg
+          python -m pip install --quiet --upgrade pip yt-dlp
+          echo "yt-dlp:  $(yt-dlp --version)"
+          echo "ffmpeg:  $(ffmpeg -version | head -1)"
+
+      - name: הורדת השמע
+        run: |
+          bash scripts/gh_fetch.sh \
+            "${{ inputs.url }}" \
+            "${{ inputs.audio_format }}" \
+            "${{ inputs.audio_quality }}" \
+            out \
+            "${{ inputs.tag }}"
+
+      # גם אם ההורדה נכשלה אנחנו מעלים את התיקייה, כדי שהאתר יקבל הודעת
+      # שגיאה אמיתית (error.json) במקום סתם "הריצה נכשלה".
+      - name: העלאת התוצאה
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: audio
+          path: out/
+          if-no-files-found: error
+          retention-days: 7
