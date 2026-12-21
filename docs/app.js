@@ -61,10 +61,10 @@ function toast(message, kind = "ok", ms = 4200) {
 }
 
 async function api(path, options = {}) {
-  const res = await fetch(WORKER + path, {
-    headers: { "Content-Type": "application/json" },
-    ...options,
-  });
+  // Content-Type רק כשיש גוף: כך בקשות GET לא גוררות Preflight מיותר.
+  const init = { ...options };
+  if (options.body && !init.headers) init.headers = { "Content-Type": "application/json" };
+  const res = await fetch(WORKER + path, init);
   const text = await res.text();
   let data;
   try { data = JSON.parse(text); } catch { data = { error: text }; }

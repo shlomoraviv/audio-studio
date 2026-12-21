@@ -1,8 +1,43 @@
 # 🎵 אולפן השמע — אתר אישי להורדת שמע מיוטיוב
 
-אתר מקומי, בעברית, שמוריד שמע מיוטיוב באיכות גבוהה — עם ממשק מודרני,
+אתר חי, בעברית, שמוריד שמע מיוטיוב באיכות גבוהה — עם ממשק מודרני,
 תור הורדות חי, ספרייה, פאנל אבחון רשת, **וסוכן הורדה ב-GitHub** שעוקף
 סינון רשת בלי שרת שנרדם.
+
+## 🌐 האתר החי (בלי שום דבר על המחשב)
+
+**<https://shlomoraviv.github.io/audio-studio/>**
+
+זו הגרסה החיה: דף סטטי ב-GitHub Pages (תיקיית `docs/`), ולכן אין צורך ב-
+`start.bat`, ב-Python או בשרת מקומי. כל מה שצריך הוא דפדפן.
+
+| חלק | איפה הוא רץ | קוד |
+|---|---|---|
+| דף האתר | GitHub Pages | `docs/` (index.html, app.js, styles.css, פונט מקומי) |
+| ממסר ה-API | Cloudflare Worker | `relay/` — `https://audio-studio.master-bot.workers.dev` |
+| סוכן ההורדה | GitHub Actions | `.github/workflows/download.yml` + `scripts/gh_fetch.sh` |
+
+מה קורה בלחיצה על הורד:
+
+1. הדף פונה אל ה-Worker (הדומיין היחיד שהאתר מדבר איתו).
+2. ה-Worker שולח ריצה של `download.yml` במאגר הזה וממתין לה.
+3. המכונה של GitHub יורדת את השמע דרך Cloudflare WARP + שרת PO Token,
+   מאמתת שהקובץ אמיתי (יש ערוץ שמע, האורך הגיוני) וממירה אותו עם ffmpeg.
+4. התוצאה מתפרסמת כ-Release (`aud-<tag>`, עם `meta.json` בגוף ה-Release).
+5. ה-Worker קורא את ה-Release ומגיש את הקובץ/התמונה/הספרייה חזרה לדף.
+
+האתר לא פונה ליוטיוב, ל-`googlevideo` או ל-`i.ytimg.com` — גם התמונות והפרטים
+עוברים דרך ה-Worker — ולכן הוא עובד גם מאחורי סינון תוכן.
+
+### הרצת הממסר (נדרש רק לעדכון)
+
+```bash
+cd relay
+npx wrangler deploy
+gh auth token | npx wrangler secret put GITHUB_TOKEN
+```
+
+ה-`GITHUB_TOKEN` נדרש כדי שה-Worker יוכל לשלוח ריצות ולקרוא את ה-Releases של המאגר.
 
 ---
 
