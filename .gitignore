@@ -21,3 +21,6 @@ cookies.txt
 # מערכת
 .DS_Store
 Thumbs.db
+
+# מטמון של Wrangler (לא נכנס למאגר)
+.wrangler/

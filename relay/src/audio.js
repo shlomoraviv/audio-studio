@@ -1,0 +1,797 @@
+/**
+ * נקודות הקצה של אתר "אולפן השמע" — הגרסה החיה.
+ *
+ * הסוכן שמוריד את השמע יושב ב-GitHub Actions (המאגר shlomoraviv/audio-studio),
+ * והתוצאה שלו מתפרסמת כ-Release: קובץ השמע + meta.json בגוף ה-Release.
+ * כאן רק מתזמרים: שולחים, עוקבים, ומגישים הלאה.
+ */
+
+const REPO = 'shlomoraviv/audio-studio';
+const WORKFLOW = 'download.yml';
+const UA =
+  'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36';
+const INNERTUBE_KEY = 'AIzaSyAO_FJ2SlqU8Q4STEHLGCilw_Y9_11qcW8';
+const SITE_HOST = 'shlomoraviv.github.io';
+
+const CORS = {
+  'access-control-allow-origin': '*',
+  'access-control-allow-headers': 'content-type, range',
+  'access-control-allow-methods': 'GET, POST, OPTIONS, HEAD',
+  'access-control-expose-headers':
+    'content-length, content-range, content-disposition, accept-ranges',
+};
+
+const FORMATS = [
+  { id: 'mp3', label: 'MP3' },
+  { id: 'm4a', label: 'M4A (ללא המרה)' },
+  { id: 'opus', label: 'Opus' },
+  { id: 'wav', label: 'WAV' },
+  { id: 'flac', label: 'FLAC' },
+];
+const QUALITIES = [
+  { id: '320', label: '320 kbps - הגבוה ביותר' },
+  { id: '256', label: '256 kbps' },
+  { id: '192', label: '192 kbps - מומלץ' },
+  { id: '128', label: '128 kbps - חסכוני' },
+  { id: '96', label: '96 kbps' },
+];
+const FORMAT_IDS = new Set(FORMATS.map((f) => f.id));
+const QUALITY_IDS = new Set(QUALITIES.map((q) => q.id));
+const MEDIA_RE = /\.(mp3|m4a|opus|wav|flac)$/i;
+const MIME_BY_EXT = {
+  mp3: 'audio/mpeg',
+  m4a: 'audio/mp4',
+  opus: 'audio/ogg',
+  wav: 'audio/wav',
+  flac: 'audio/flac',
+};
+const TAG_RE = /^[A-Za-z0-9_-]{6,48}$/;
+const ACTIVE_STATUSES = ['queued', 'requested', 'waiting', 'pending', 'in_progress'];
+
+/* ------------------------------------------------------------------ עזר */
+
+function json(value, status = 200, extra = {}) {
+  return new Response(JSON.stringify(value), {
+    status,
+    headers: {
+      'content-type': 'application/json; charset=utf-8',
+      'cache-control': 'no-store',
+      ...CORS,
+      ...extra,
+    },
+  });
+}
+
+/** האם הבקשה הגיעה מהאתר שלנו (או מפיתוח מקומי). */
+function fromSite(request) {
+  const origin = request.headers.get('origin') ?? '';
+  const referer = request.headers.get('referer') ?? '';
+  return (
+    origin === `https://${SITE_HOST}` ||
+    origin.startsWith('http://localhost:') ||
+    origin.startsWith('http://127.0.0.1:') ||
+    referer.startsWith(`https://${SITE_HOST}/`)
+  );
+}
+
+/** מוציא מזהה סרטון (11 תווים) מקישור יוטיוב או ממזהה בודד. */
+function videoId(input) {
+  const raw = String(input ?? '').trim();
+  if (/^[\w-]{11}$/.test(raw)) return raw;
+  const patterns = [
+    /[?&]v=([\w-]{11})/,
+    /youtu\.be\/([\w-]{11})/,
+    /\/shorts\/([\w-]{11})/,
+    /\/embed\/([\w-]{11})/,
+    /\/live\/([\w-]{11})/,
+  ];
+  for (const pattern of patterns) {
+    const found = raw.match(pattern);
+    if (found) return found[1];
+  }
+  return '';
+}
+
+function durationText(seconds) {
+  const total = Math.max(0, Math.floor(Number(seconds) || 0));
+  const h = Math.floor(total / 3600);
+  const m = Math.floor((total % 3600) / 60);
+  const s = total % 60;
+  return h
+    ? `${h}:${String(m).padStart(2, '0')}:${String(s).padStart(2, '0')}`
+    : `${m}:${String(s).padStart(2, '0')}`;
+}
+
+/** קריאה ל-GitHub API עם הטוקן השמור ב-Worker. */
+function github(env, path, init = {}) {
+  return fetch(`https://api.github.com${path}`, {
+    ...init,
+    headers: {
+      accept: 'application/vnd.github+json',
+      'user-agent': 'audio-studio-site',
+      authorization: `Bearer ${env.GITHUB_TOKEN ?? ''}`,
+      'x-github-api-version': '2022-11-28',
+      ...(init.headers ?? {}),
+    },
+  });
+}
+
+function releaseTag(tag) {
+  return `aud-${tag}`;
+}
+
+/** קריאת ה-Release של הורדה לפי תגית. מחזיר null אם אין כזה. */
+async function releaseOf(env, tag) {
+  const res = await github(env, `/repos/${REPO}/releases/tags/${encodeURIComponent(releaseTag(tag))}`);
+  if (!res.ok) return null;
+  const data = await res.json().catch(() => null);
+  if (!data) return null;
+  return decorateRelease(data);
+}
+
+function decorateRelease(data) {
+  let body = {};
+  try {
+    body = JSON.parse(data.body || '{}');
+  } catch {
+    body = {};
+  }
+  if (!body || typeof body !== 'object') body = {};
+  return {
+    tag: String(data.tag_name || ''),
+    name: String(data.name || ''),
+    created_at: String(data.created_at || ''),
+    body,
+    assets: (data.assets || []).map((a) => ({
+      id: a.id,
+      name: a.name,
+      size: Number(a.size) || 0,
+    })),
+  };
+}
+
+/** רשימת הריצות האחרונות של סוכן ההורדה. */
+async function runsOf(env) {
+  const res = await github(
+    env,
+    `/repos/${REPO}/actions/workflows/${WORKFLOW}/runs?event=workflow_dispatch&per_page=30`,
+  );
+  if (!res.ok) return [];
+  const data = await res.json().catch(() => null);
+  return data?.workflow_runs ?? [];
+}
+
+function findRun(runs, tag) {
+  const wanted = `audio:${tag}`;
+  return runs.find((run) => run.display_title === wanted || run.name === wanted) || null;
+}
+
+/* -------------------------------------------------------- מצב משימה */
+
+async function stateOf(env, tag) {
+  if (!TAG_RE.test(tag)) {
+    return { ok: false, error: 'מזהה המשימה אינו תקין.' };
+  }
+
+  // קודם כל בודקים אם התוצאה כבר פורסמה (Release) — זה המצב הסופי.
+  const rel = await releaseOf(env, tag);
+  if (rel) {
+    if (rel.body.ok === false) {
+      return {
+        ok: true,
+        state: 'error',
+        tag,
+        error: rel.body.error || 'ההורדה נכשלה בסוכן.',
+        detail: rel.body.detail || '',
+        message: 'ההורדה נכשלה',
+        phase: 'error',
+      };
+    }
+    const media = rel.assets.find((a) => MEDIA_RE.test(a.name));
+    const meta = rel.body;
+    const name = meta.file || media?.name || '';
+    return {
+      ok: true,
+      state: 'done',
+      tag,
+      percent: 100,
+      phase: 'done',
+      title: meta.title || rel.name || '',
+      uploader: meta.uploader || '',
+      duration: Number(meta.duration) || 0,
+      format: meta.format || '',
+      quality: meta.quality || '',
+      filename: name,
+      filesize: Number(meta.filesize) || media?.size || 0,
+      size_text: humanSize(Number(meta.filesize) || media?.size || 0),
+      video_id: meta.video_id || '',
+      file: `/audio/file?id=${encodeURIComponent(tag)}`,
+      stream: `/audio/stream?id=${encodeURIComponent(tag)}`,
+      message: 'הקובץ מוכן — מורידים אותו עכשיו',
+    };
+  }
+
+  // אין Release עדיין — בודקים את הריצה ב-GitHub.
+  const runs = await runsOf(env);
+  const run = findRun(runs, tag);
+  if (!run) {
+    return {
+      ok: true,
+      state: 'queued',
+      tag,
+      percent: 0,
+      phase: 'queued',
+      message: 'ההורדה נשלחה לסוכן ה-GitHub…',
+    };
+  }
+  if (run.status !== 'in_progress' && run.status !== 'completed') {
+    return {
+      ok: true,
+      state: 'queued',
+      tag,
+      run_id: run.id,
+      percent: 0,
+      phase: 'queued',
+      message: 'הסוכן ממתין למכונה פנויה ב-GitHub…',
+    };
+  }
+  if (run.status === 'in_progress') {
+    return {
+      ok: true,
+      state: 'running',
+      tag,
+      run_id: run.id,
+      percent: 0,
+      phase: 'downloading',
+      message: 'הסוכן מוריד את השמע ברשת נקייה…',
+    };
+  }
+
+  // הריצה הסתיימה
+  if (run.conclusion === 'cancelled') {
+    return {
+      ok: true,
+      state: 'cancelled',
+      tag,
+      run_id: run.id,
+      error: 'ההורדה בוטלה.',
+      message: 'ההורדה בוטלה',
+      phase: 'cancelled',
+    };
+  }
+  if (run.conclusion !== 'success' && run.conclusion !== 'neutral') {
+    const detail =
+      {
+        failure: 'הריצה נכשלה בסוכן.',
+        cancelled: 'הריצה בוטלה.',
+        timed_out: 'הריצה עברה את מגבלת הזמן.',
+        startup_failure: 'הסוכן לא הצליח לעלות.',
+      }[run.conclusion] || `הריצה הסתיימה בסטטוס ${run.conclusion}.`;
+    return {
+      ok: true,
+      state: 'error',
+      tag,
+      run_id: run.id,
+      error: detail,
+      message: 'ההורדה נכשלה',
+      phase: 'error',
+    };
+  }
+
+  // הריצה הצליחה אבל הפרסום עוד רגע בדרך (מרוץ קצר בין הסיום ל-Release).
+  const age = Date.now() - Date.parse(run.updated_at || run.created_at || 0);
+  if (age < 30000) {
+    return {
+      ok: true,
+      state: 'running',
+      tag,
+      run_id: run.id,
+      percent: 0,
+      phase: 'publishing',
+      message: 'הסוכן סיים — מפרסם את הקובץ…',
+    };
+  }
+  return {
+    ok: true,
+    state: 'error',
+    tag,
+    run_id: run.id,
+    error: 'הסוכן סיים אבל הקובץ לא פורסם. נסה שוב.',
+    message: 'ההורדה נכשלה',
+    phase: 'error',
+  };
+}
+
+function humanSize(bytes) {
+  if (!bytes) return '';
+  const units = ['B', 'KB', 'MB', 'GB'];
+  let n = Number(bytes);
+  let i = 0;
+  while (n >= 1024 && i < units.length - 1) {
+    n /= 1024;
+    i += 1;
+  }
+  return `${i === 0 ? n.toFixed(0) : n.toFixed(1)} ${units[i]}`;
+}
+
+/* -------------------------------------------------------- יצירת הורדה */
+
+async function createJob(env, request, url) {
+  let payload = {};
+  const type = request.headers.get('content-type') ?? '';
+  if (type.includes('application/json')) {
+    payload = await request.json().catch(() => ({}));
+  } else {
+    payload = Object.fromEntries(url.searchParams);
+  }
+
+  const id = videoId(payload.url ?? payload.v ?? '');
+  if (!id) return json({ ok: false, error: 'אפשר להזין קישור של יוטיוב בלבד.' }, 400);
+
+  const format = FORMAT_IDS.has(String(payload.format)) ? String(payload.format) : 'mp3';
+  const quality = QUALITY_IDS.has(String(payload.quality)) ? String(payload.quality) : '192';
+
+  if (!env.GITHUB_TOKEN) {
+    return json({ ok: false, error: 'הסוכן בענן לא מוגדר כרגע — חסר טוקן GitHub בשרת.' }, 503);
+  }
+
+  // לא להציף את התור: עד ארבע הורדות במקביל.
+  const runs = await runsOf(env);
+  const busy = runs.filter((run) => ACTIVE_STATUSES.includes(run.status)).length;
+  if (busy >= 4) {
+    return json({ ok: false, error: 'יש כרגע כמה הורדות בתור — נסה שוב בעוד דקה.' }, 429);
+  }
+
+  const tag = `${id}-${Math.random().toString(36).slice(2, 8)}`;
+  const dispatched = await github(
+    env,
+    `/repos/${REPO}/actions/workflows/${WORKFLOW}/dispatches`,
+    {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({
+        ref: 'main',
+        inputs: {
+          tag,
+          url: `https://www.youtube.com/watch?v=${id}`,
+          audio_format: format,
+          audio_quality: quality,
+        },
+      }),
+    },
+  );
+  if (!dispatched.ok) {
+    const text = await dispatched.text().catch(() => '');
+    return json(
+      {
+        ok: false,
+        error: 'לא הצלחתי לשלוח את ההורדה לסוכן ה-GitHub.',
+        detail: `GitHub ${dispatched.status} ${text.slice(0, 160)}`,
+      },
+      502,
+    );
+  }
+
+  return json({
+    ok: true,
+    job: {
+      id: tag,
+      tag,
+      url: `https://www.youtube.com/watch?v=${id}`,
+      video_id: id,
+      format,
+      quality,
+      state: 'queued',
+      percent: 0,
+      mode: 'github',
+      created_at: Date.now() / 1000,
+      message: 'ההורדה נשלחה לסוכן ה-GitHub…',
+    },
+  });
+}
+
+/* ------------------------------------------------------------ ביטול */
+
+async function cancelJob(env, tag) {
+  if (!TAG_RE.test(tag)) return json({ ok: false, error: 'מזהה לא תקין' }, 400);
+  const runs = await runsOf(env);
+  const run = findRun(runs, tag);
+  if (run && ACTIVE_STATUSES.includes(run.status)) {
+    await github(env, `/repos/${REPO}/actions/runs/${run.id}/cancel`, { method: 'POST' }).catch(
+      () => null,
+    );
+  }
+  return json({ ok: true });
+}
+
+/* -------------------------------------------------------- פרטי הסרטון */
+
+async function infoFor(id, origin) {
+  let title = '';
+  let uploader = '';
+  let duration = 0;
+  let views = 0;
+  let reason = '';
+  let client = 'youtubei';
+
+  // InnerTube (אותו מסלול שהאתר המקומי השתמש בו): מחזיר גם אורך וצפיות,
+  // גם כשהפורמטים עצמם חסומים על ידי יוטיוב.
+  try {
+    const res = await fetch(
+      `https://www.youtube.com/youtubei/v1/player?key=${INNERTUBE_KEY}`,
+      {
+        method: 'POST',
+        headers: {
+          'content-type': 'application/json',
+          'user-agent': UA,
+          'accept-language': 'he-IL,he;q=0.9',
+        },
+        body: JSON.stringify({
+          context: {
+            client: { clientName: 'WEB', clientVersion: '2.20251201.00.00', hl: 'he', gl: 'IL' },
+          },
+          videoId: id,
+        }),
+        signal: AbortSignal.timeout(7000),
+      },
+    );
+    if (res.ok) {
+      const data = await res.json().catch(() => null);
+      const details = data?.videoDetails;
+      if (details) {
+        title = String(details.title ?? '');
+        uploader = String(details.author ?? '');
+        duration = Number(details.lengthSeconds) || 0;
+        views = Number(details.viewCount) || 0;
+      } else if (data?.playabilityStatus?.reason) {
+        reason = String(data.playabilityStatus.reason);
+      }
+    }
+  } catch {
+    // ננסה את oEmbed
+  }
+
+  if (!title) {
+    try {
+      const res = await fetch(
+        `https://www.youtube.com/oembed?url=${encodeURIComponent(
+          `https://www.youtube.com/watch?v=${id}`,
+        )}&format=json`,
+        { headers: { 'user-agent': UA }, signal: AbortSignal.timeout(6000) },
+      );
+      if (res.ok) {
+        const data = await res.json();
+        title = String(data.title ?? '');
+        uploader = String(data.author_name ?? '');
+        client = 'oembed';
+      }
+    } catch {
+      // ריק — נחזיר שגיאה מסודרת למטה
+    }
+  }
+
+  if (!title) {
+    return {
+      ok: false,
+      error: reason ? `יוטיוב לא מסרה את פרטי הסרטון: ${reason}` : 'לא הצלחתי לקרוא את פרטי הסרטון.',
+    };
+  }
+
+  return {
+    ok: true,
+    info: {
+      video_id: id,
+      title,
+      uploader,
+      duration,
+      duration_text: durationText(duration),
+      view_count: views,
+      thumbnail: `${origin}/audio/thumb?v=${id}`,
+      webpage_url: `https://www.youtube.com/watch?v=${id}`,
+      is_playlist: false,
+      entries: 0,
+      client_used: client,
+    },
+  };
+}
+
+/* ---------------------------------------------------------- תמונה ממוזערת */
+
+const THUMBS = [
+  { name: 'maxresdefault', floor: 5000 },
+  { name: 'sddefault', floor: 5000 },
+  { name: 'hqdefault', floor: 1500 },
+  { name: 'mqdefault', floor: 800 },
+];
+
+async function thumbnail(id) {
+  for (const size of THUMBS) {
+    try {
+      const answer = await fetch(`https://i.ytimg.com/vi/${id}/${size.name}.jpg`, {
+        cf: { cacheEverything: true, cacheTtl: 21600 },
+      });
+      if (!answer.ok) continue;
+      const bytes = await answer.arrayBuffer();
+      if (bytes.byteLength < size.floor) continue;
+      return new Response(bytes, {
+        headers: {
+          'content-type': 'image/jpeg',
+          'content-length': String(bytes.byteLength),
+          'cache-control': 'public, max-age=21600',
+          ...CORS,
+        },
+      });
+    } catch {
+      // מידה חסרה או חסומה — מנסים את הקטנה הבאה
+    }
+  }
+  return null;
+}
+
+/* ------------------------------------------------------ הגשת הקובץ */
+
+async function mediaResponse(env, request, url, inline) {
+  const tag = String(url.searchParams.get('id') ?? '');
+  if (!TAG_RE.test(tag)) return json({ ok: false, error: 'מזהה לא תקין' }, 400);
+
+  const rel = await releaseOf(env, tag);
+  if (!rel) return json({ ok: false, error: 'הקובץ עוד לא מוכן' }, 404);
+  const asset = rel.assets.find((a) => MEDIA_RE.test(a.name));
+  if (!asset) return json({ ok: false, error: 'אין קובץ בהורדה הזו' }, 404);
+
+  const range = request.headers.get('range');
+  const method = request.method === 'HEAD' ? 'HEAD' : 'GET';
+
+  // GitHub מחזיר Redirect חתום להורדת הנכס. עוקבים אחריו בלי הטוקן.
+  const first = await fetch(`https://api.github.com/repos/${REPO}/releases/assets/${asset.id}`, {
+    method: 'GET',
+    redirect: 'manual',
+    headers: {
+      authorization: `Bearer ${env.GITHUB_TOKEN ?? ''}`,
+      accept: 'application/octet-stream',
+      'user-agent': 'audio-studio-site',
+      ...(range ? { range } : {}),
+    },
+  });
+
+  let upstream = null;
+  if (first.status >= 300 && first.status < 400) {
+    const location = first.headers.get('location');
+    if (location) {
+      upstream = await fetch(location, {
+        method,
+        headers: range ? { range } : {},
+        redirect: 'follow',
+      });
+    }
+  }
+  if (!upstream && first.ok) upstream = first;
+
+  if (!upstream || (upstream.status !== 200 && upstream.status !== 206)) {
+    return json(
+      {
+        ok: false,
+        error: 'הקובץ לא זמין כרגע',
+        detail: `GitHub ${upstream?.status ?? first.status}`,
+      },
+      502,
+    );
+  }
+
+  const meta = rel.body ?? {};
+  const suffix = (/\.([A-Za-z0-9]+)$/.exec(asset.name) ?? ['', 'mp3'])[1].toLowerCase();
+  let name = String(url.searchParams.get('name') || meta.file || asset.name)
+    .replace(/[\\/:*?"<>|\u0000-\u001f]/g, ' ')
+    .replace(/\s{2,}/g, ' ')
+    .trim();
+  if (!name) name = asset.name;
+  if (!name.toLowerCase().endsWith(`.${suffix}`)) name = `${name}.${suffix}`;
+
+  const type = inline ? MIME_BY_EXT[suffix] || 'application/octet-stream' : 'application/octet-stream';
+  const headers = new Headers({
+    'content-type': type,
+    'accept-ranges': 'bytes',
+    'content-disposition': `${inline ? 'inline' : 'attachment'}; filename*=UTF-8''${encodeURIComponent(name)}`,
+    'cache-control': 'no-store',
+    ...CORS,
+  });
+  const length = upstream.headers.get('content-length');
+  if (length) headers.set('content-length', length);
+  const contentRange = upstream.headers.get('content-range');
+  if (contentRange) headers.set('content-range', contentRange);
+
+  return new Response(method === 'HEAD' ? null : upstream.body, {
+    status: upstream.status,
+    headers,
+  });
+}
+
+/* ----------------------------------------------------------- ספרייה */
+
+async function library(env) {
+  const res = await github(env, `/repos/${REPO}/releases?per_page=60`);
+  if (!res.ok) return json({ ok: false, error: 'לא הצלחתי לקרוא את הספרייה' }, 502);
+  const list = await res.json().catch(() => []);
+  const items = [];
+  for (const raw of Array.isArray(list) ? list : []) {
+    if (!String(raw.tag_name ?? '').startsWith('aud-')) continue;
+    const rel = decorateRelease(raw);
+    if (!rel.body || rel.body.ok !== true) continue;
+    const media = rel.assets.find((a) => MEDIA_RE.test(a.name));
+    if (!media) continue;
+    const tag = rel.tag.replace(/^aud-/, '');
+    items.push({
+      tag,
+      title: rel.body.title || rel.name || media.name,
+      uploader: rel.body.uploader || '',
+      duration: Number(rel.body.duration) || 0,
+      format: rel.body.format || '',
+      quality: rel.body.quality || '',
+      file: media.name,
+      size: media.size,
+      modified: Math.floor(Date.parse(rel.created_at || '') / 1000) || 0,
+      video_id: rel.body.video_id || '',
+      url: `/audio/file?id=${encodeURIComponent(tag)}`,
+      stream: `/audio/stream?id=${encodeURIComponent(tag)}`,
+    });
+  }
+  return json({ ok: true, items });
+}
+
+/* ----------------------------------------------------------- אבחון */
+
+const PROBE_HOSTS = [
+  { host: 'www.youtube.com', purpose: 'אתר יוטיוב — שליפת פרטי הסרטון (oEmbed / InnerTube)' },
+  { host: 'youtubei.googleapis.com', purpose: 'מודעה פנימית של יוטיוב (InnerTube)' },
+  { host: 'i.ytimg.com', purpose: 'שרת התמונות — משמש לתצוגה המקדימה' },
+  { host: 'api.github.com', purpose: 'GitHub API — שליחת ההורדה וקריאת המצב' },
+  { host: 'github.com', purpose: 'אחסון התוצאות של GitHub Actions (Releases)' },
+  { host: 'cloudflare.com', purpose: 'בדיקת חיבור כללית' },
+];
+
+async function timed(fn, ms = 6000) {
+  const started = Date.now();
+  try {
+    const res = await fn();
+    return { ok: Boolean(res && (res.ok || res.status < 500)), status: res?.status ?? 0, ms: Date.now() - started };
+  } catch (err) {
+    return { ok: false, status: 0, ms: Date.now() - started, error: String(err?.message ?? err).slice(0, 120) };
+  }
+}
+
+async function diagnostics(env) {
+  const checks = await Promise.all([
+    timed(() =>
+      fetch('https://www.youtube.com/oembed?url=https://www.youtube.com/watch?v=jNQXAC9IVRw&format=json', {
+        headers: { 'user-agent': UA },
+        signal: AbortSignal.timeout(6000),
+      }),
+    ),
+    timed(() =>
+      fetch(`https://youtubei.googleapis.com/youtubei/v1/player?key=${INNERTUBE_KEY}`, {
+        method: 'POST',
+        headers: { 'content-type': 'application/json', 'user-agent': UA },
+        body: JSON.stringify({
+          context: { client: { clientName: 'WEB', clientVersion: '2.20251201.00.00' } },
+          videoId: 'jNQXAC9IVRw',
+        }),
+        signal: AbortSignal.timeout(6000),
+      }),
+    ),
+    timed(() => fetch('https://i.ytimg.com/vi/jNQXAC9IVRw/hqdefault.jpg', { signal: AbortSignal.timeout(6000) })),
+    timed(() => github(env, `/repos/${REPO}`)),
+    timed(() => fetch('https://github.com', { method: 'HEAD', signal: AbortSignal.timeout(6000) })),
+    timed(() => fetch('https://www.cloudflare.com/cdn-cgi/trace', { signal: AbortSignal.timeout(6000) })),
+  ]);
+
+  const hosts = PROBE_HOSTS.map((item, i) => ({
+    host: item.host,
+    purpose: item.purpose,
+    status: checks[i].ok ? 'ok' : 'blocked',
+    http: checks[i].status,
+    ms: checks[i].ms,
+    error: checks[i].error || '',
+  }));
+  const blocked = hosts.filter((h) => h.status !== 'ok');
+
+  return json({
+    ok: true,
+    hosts,
+    filter_detected: false,
+    filter_name: null,
+    can_download_locally: true,
+    summary_he: blocked.length
+      ? `מהשרת בענן יש בעיה ב-${blocked.length} מארחים: ${blocked.map((b) => b.host).join(', ')}`
+      : 'כל המארחים הנדרשים זמינים מהשרת בענן. ההורדות עצמן מתבצעות במכונה של GitHub.',
+    advice_he: blocked.length
+      ? ['אם רק מארח אחד חסום — ייתכן שההורדה עדיין תעבוד. נסה הורדה קצרה כדי לבדוק.']
+      : ['האתר עצמו פונה רק לדומיין של השרת הזה, ולכן גם ברשת מסוננת הוא נטען כראוי.'],
+    ffmpeg: true,
+    remote: {
+      enabled: true,
+      url: REPO,
+      online: Boolean(env.GITHUB_TOKEN),
+      detail: env.GITHUB_TOKEN ? 'הסוכן מחובר' : 'חסר טוקן GitHub בשרת',
+    },
+    agent: {
+      repo: REPO,
+      workflow: WORKFLOW,
+      ready: Boolean(env.GITHUB_TOKEN),
+    },
+  });
+}
+
+/* -------------------------------------------------------- ניתוב ראשי */
+
+export async function handleAudio(request, env, url) {
+  try {
+    if (url.pathname === '/audio/config') {
+      return json({
+        ok: true,
+        formats: FORMATS,
+        qualities: QUALITIES,
+        ffmpeg: true,
+        server_mode: true,
+        settings: { default_format: 'mp3', default_quality: '192' },
+        gh: { enabled: true, repo: REPO, workflow: WORKFLOW, ready: Boolean(env.GITHUB_TOKEN) },
+        can_download_locally: true,
+        filter_detected: false,
+      });
+    }
+
+    if (url.pathname === '/audio/thumb') {
+      const id = videoId(url.searchParams.get('v') ?? url.searchParams.get('url') ?? '');
+      if (!id) return json({ ok: false, error: 'לא זוהה קישור ליוטיוב' }, 400);
+      const picture = await thumbnail(id);
+      if (!picture) return json({ ok: false, error: 'לא נמצאה תמונה לסרטון' }, 404);
+      return picture;
+    }
+
+    if (url.pathname === '/audio/info') {
+      const id = videoId(url.searchParams.get('v') ?? url.searchParams.get('url') ?? '');
+      if (!id) return json({ ok: false, error: 'לא זוהה קישור ליוטיוב' }, 400);
+      return json(await infoFor(id, url.origin));
+    }
+
+    if (url.pathname === '/audio/file') return mediaResponse(env, request, url, false);
+    if (url.pathname === '/audio/stream') return mediaResponse(env, request, url, true);
+
+    if (url.pathname === '/audio/library') {
+      if (!fromSite(request)) return json({ ok: false, error: 'גישה נדחתה' }, 403);
+      return library(env);
+    }
+
+    if (!fromSite(request)) return json({ ok: false, error: 'גישה נדחתה' }, 403);
+
+    if (url.pathname === '/audio/jobs' && request.method === 'POST') {
+      return createJob(env, request, url);
+    }
+
+    if (url.pathname === '/audio/job') {
+      const tag = String(url.searchParams.get('id') ?? url.searchParams.get('tag') ?? '');
+      return json(await stateOf(env, tag));
+    }
+
+    if (url.pathname === '/audio/jobs' && request.method === 'GET') {
+      const tag = String(url.searchParams.get('id') ?? url.searchParams.get('tag') ?? '');
+      if (tag) return json(await stateOf(env, tag));
+      return json({ ok: false, error: 'חסר מזהה משימה' }, 400);
+    }
+
+    if (url.pathname === '/audio/cancel') {
+      const tag = String(url.searchParams.get('id') ?? url.searchParams.get('tag') ?? '');
+      return cancelJob(env, tag);
+    }
+
+    if (url.pathname === '/audio/diagnostics') {
+      return diagnostics(env);
+    }
+
+    return json({ ok: false, error: 'not found' }, 404);
+  } catch (err) {
+    return json(
+      { ok: false, error: 'שגיאה בשרת הממסר', detail: String(err?.message ?? err).slice(0, 200) },
+      500,
+    );
+  }
+}
