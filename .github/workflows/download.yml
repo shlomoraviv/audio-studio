@@ -3,13 +3,13 @@
 #
 # למה זה קיים: הרשת של המשתמש מסוננת (Netspark/אתרוג), והמסנן מחליף את
 # קובץ השמע בקליפ דמה. הריצה הזו מתבצעת בשרת של GitHub — רשת נקייה —
-# והקובץ האמיתי חוזר אל המחשב של המשתמש.
+# והקובץ האמיתי חוזר אל המשתמש.
 #
-# היתרון על פני Render חינמי: אין "הירדמות" ואין זמן עלייה (cold start);
-# כל ריצה מתחילה מיד, והמכסה החינמית מספיקה לאלפי הורדות בחודש.
+# האתר החי (GitHub Pages) שולח את הבקשה דרך Worker, וזה מריץ את ה-workflow
+# הזה. בסוף הריצה הקובץ ותוצאותיה מתפרסמים כ-Release, והאתר מגיש אותם
+# חזרה בדומיין שלו (כדי ששום בקשה לא תצא אל מחוץ למארח שמותר בסינון).
 #
-# האתר קורא ל-workflow הזה דרך ה-API, ולכן שם הריצה חייב להכיל את התגית
-# כדי שאפשר יהיה לזהות בדיוק את הריצה של הבקשה.
+# שם הריצה חייב להכיל את התגית כדי שאפשר יהיה לזהות בדיוק את הריצה של הבקשה.
 # ---------------------------------------------------------------------------
 name: audio-fetch
 
@@ -38,7 +38,7 @@ on:
         type: string
 
 permissions:
-  contents: read
+  contents: write
 
 concurrency:
   group: audio-${{ inputs.tag }}
@@ -48,7 +48,7 @@ jobs:
   fetch:
     name: הורדת שמע
     runs-on: ubuntu-latest
-    timeout-minutes: 25
+    timeout-minutes: 30
     steps:
       - name: משיכת הקוד
         uses: actions/checkout@v4
@@ -68,20 +68,13 @@ jobs:
             sudo apt-get update -qq
             sudo apt-get install -y -qq ffmpeg
           fi
-          python -m pip install --quiet --upgrade pip yt-dlp
+          python -m pip install --quiet --upgrade pip yt-dlp bgutil-ytdlp-pot-provider
           echo "yt-dlp:  $(yt-dlp --version)"
           echo "ffmpeg:  $(ffmpeg -version | head -1)"
 
-      # מכונות של GitHub הן כתובות IP של שרתים, ויוטיוב דורשת מהן אימות
-      # אנושי ("Sign in to confirm you're not a bot"). הפתרון התקני של yt-dlp
-      # למצב כזה הוא קוקיז של דפדפן מחובר.
-      #
-      # כדי להפעיל: צור במאגר סוד בשם YT_COOKIES (Settings -> Secrets and
-      # variables -> Actions) והדבק לתוכו קובץ cookies בפורמט Netscape.
-      # בלי הסוד הזה הריצה תחזיר שגיאה מוסברת במקום קובץ.
-      #
-      # שים לב: אין לשלוח לאנשים אחרים את תוכן הקוקיז — הן מאפשרות גישה
-      # לחשבון גוגל שלך.
+      # יוטיוב דורשת מכתובות IP של שרתים אימות אנושי ("Sign in to confirm
+      # you're not a bot"). עם קוקיז של דפדפן מחובר (הסוד YT_COOKIES)
+      # הבדיקה עוברת. אם הסוד לא הוגדר — ממשיכים בלעדיו.
       - name: הכנת קוקיז מהסוד (אם הוגדר)
         env:
           YT_COOKIES: ${{ secrets.YT_COOKIES }}
@@ -90,8 +83,36 @@ jobs:
             printf '%s\n' "$YT_COOKIES" > cookies.txt
             echo "🍪 נטענו קוקיז מהסוד YT_COOKIES"
           else
-            echo "ℹ️  לא הוגדר סוד YT_COOKIES — הריצה תנסה בלי קוקיז"
+            echo "ℹ️  לא הוגדר סוד YT_COOKIES — מסתמכים על WARP ו-PO Token"
           fi
+
+      # שרת PO Token: מייצר את ההוכחה שיוטיוב דורשת מתוך הדף עצמו, ובלעדיו
+      # יוטיוב לא מוסרת את זרמי המדיה למכונות של GitHub.
+      - name: הפעלת שרת PO Token
+        run: |
+          set -euo pipefail
+          git clone --quiet --depth 1 https://github.com/Brainicism/bgutil-ytdlp-pot-provider /tmp/bg
+          cd /tmp/bg/server
+          npm i --silent
+          npx tsc
+          nohup node /tmp/bg/server/build/main.js --port 4416 > /tmp/bg.log 2>&1 &
+          sleep 6
+          curl -s -m 10 http://127.0.0.1:4416/ping && echo " <- pot ready"
+
+      # כתובת יציאה של Cloudflare WARP: חלק מכתובות היציאה של WARP מתקבלות
+      # על ידי יוטיוב, והסקריפט יודע להחליף זהות אם כתובת מסרבת.
+      - name: הפעלת WARP
+        run: |
+          curl -fsSL https://pkg.cloudflareclient.com/pubkey.gpg | sudo gpg --yes --dearmor -o /usr/share/keyrings/cloudflare-warp-archive-keyring.gpg || true
+          echo "deb [signed-by=/usr/share/keyrings/cloudflare-warp-archive-keyring.gpg] https://pkg.cloudflareclient.com/ $(lsb_release -cs) main" | sudo tee /etc/apt/sources.list.d/cloudflare-client.list
+          sudo apt-get update -qq
+          sudo apt-get install -y cloudflare-warp
+          warp-cli --accept-tos registration new || true
+          warp-cli --accept-tos mode proxy || true
+          warp-cli --accept-tos proxy port 40000 || true
+          warp-cli --accept-tos connect || true
+          sleep 8
+          curl -s -m 20 -x socks5://127.0.0.1:40000 https://www.cloudflare.com/cdn-cgi/trace | grep -E "^(ip|warp)=" || true
 
       - name: הורדת השמע
         run: |
@@ -102,8 +123,8 @@ jobs:
             out \
             "${{ inputs.tag }}"
 
-      # גם אם ההורדה נכשלה אנחנו מעלים את התיקייה, כדי שהאתר יקבל הודעת
-      # שגיאה אמיתית (error.json) במקום סתם "הריצה נכשלה".
+      # גם אם ההורדה נכשלה אנחנו מעלים את התיקייה, כדי שאפשר יהיה לקבל
+      # הודעת שגיאה אמיתית (error.json) במקום סתם "הריצה נכשלה".
       - name: העלאת התוצאה
         if: always()
         uses: actions/upload-artifact@v4
@@ -112,3 +133,96 @@ jobs:
           path: out/
           if-no-files-found: error
           retention-days: 7
+
+      # פרסום כ-Release: האתר קורא מכאן את המצב (meta.json או error.json
+      # בגוף ה-Release) ומגיש את הקובץ עצמו דרך Worker בדומיין מותר.
+      - name: פרסום הקובץ וסיכום התוצאה
+        if: always()
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          TAG: ${{ inputs.tag }}
+          FMT: ${{ inputs.audio_format }}
+          QUALITY: ${{ inputs.audio_quality }}
+        run: |
+          set -uo pipefail
+          tag="aud-$TAG"
+          mkdir -p out
+          ls -la out || true
+
+          python3 - <<'PY'
+          import json, os, pathlib
+
+          out = pathlib.Path("out")
+          meta = out / "meta.json"
+          err = out / "error.json"
+          if meta.exists():
+              data = json.loads(meta.read_text(encoding="utf-8"))
+              summary = {
+                  "ok": True,
+                  "tag": os.environ.get("TAG", ""),
+                  "video_id": data.get("video_id", ""),
+                  "title": data.get("title") or "שמע מיוטיוב",
+                  "uploader": data.get("uploader") or "",
+                  "duration": int(data.get("duration") or 0),
+                  "file": data.get("file") or "",
+                  "filesize": int(data.get("filesize") or 0),
+                  "format": data.get("format") or os.environ.get("FMT", ""),
+                  "quality": str(data.get("quality") or os.environ.get("QUALITY", "")),
+              }
+          else:
+              if err.exists():
+                  try:
+                      e = json.loads(err.read_text(encoding="utf-8"))
+                  except Exception:
+                      e = {"error": "ההורדה נכשלה בסוכן.", "detail": ""}
+                  summary = {
+                      "ok": False,
+                      "tag": os.environ.get("TAG", ""),
+                      "error": e.get("error") or "ההורדה נכשלה בסוכן.",
+                      "detail": str(e.get("detail") or "")[-600:],
+                  }
+              else:
+                  summary = {
+                      "ok": False,
+                      "tag": os.environ.get("TAG", ""),
+                      "error": "הסוכן לא הפיק תוצאה.",
+                      "detail": "",
+                  }
+                  (out / "error.json").write_text(
+                      json.dumps({"ok": False, **{k: summary[k] for k in ("error", "detail")}},
+                                 ensure_ascii=False),
+                      encoding="utf-8",
+                  )
+          (out / "summary.json").write_text(
+              json.dumps(summary, ensure_ascii=False), encoding="utf-8"
+          )
+          print("summary:", summary.get("ok"), summary.get("title") or summary.get("error"))
+          PY
+
+          files=()
+          if [ -f out/meta.json ]; then
+            for f in out/*; do
+              [ -f "$f" ] || continue
+              case "$f" in
+                out/summary.json) ;;
+                out/error.json) ;;
+                *) files+=("$f") ;;
+              esac
+            done
+          else
+            files=(out/error.json)
+          fi
+
+          title="$(python3 -c 'import json;print(json.load(open("out/summary.json",encoding="utf-8")).get("title") or "שמע מיוטיוב")')"
+
+          gh release delete "$tag" --yes --cleanup-tag >/dev/null 2>&1 || true
+          gh release create "$tag" "${files[@]}" \
+            --title "$title" \
+            --notes-file out/summary.json
+
+          # לשמור רק את התוצאות האחרונות כדי שדף הספרייה לא יתמלא בכפילויות
+          gh release list --limit 100 --json tagName,createdAt -q '.[] | select(.tagName|startswith("aud-")) | [.tagName,.createdAt] | @tsv' \
+            | sort -k2 -r | tail -n +41 | while read -r old _; do
+                [ "$old" = "$tag" ] && continue
+                gh release delete "$old" --yes --cleanup-tag >/dev/null 2>&1 || true
+              done
