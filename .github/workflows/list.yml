@@ -67,6 +67,6 @@ jobs:
               --extractor-args "youtubepot-bgutilhttp:base_url=http://127.0.0.1:4416" \
               --js-runtimes node --flat-playlist --no-warnings --ignore-errors \
               --playlist-end 300 \
-              --print "SORTP|%(id)s|%(view_count)s|%(title)s" "$URL" 2>&1 | grep -E "^SORTP\||ERROR" | head -70
+              --print "SORTP|%(id)s|%(view_count)s|%(title)s" "$URL" 2>&1 | grep -E "^SORTP\||ERROR" | head -400 || true
             sleep 2
           done
