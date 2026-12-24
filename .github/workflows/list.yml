@@ -1,0 +1,72 @@
+# זמני — דוח שידור: מציג את הסרטונים הפופולריים בערוצי יוטיוב שהוזנו.
+name: list-channel
+
+run-name: "list:${{ inputs.tag }}"
+
+on:
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "מזהה ריצה"
+        required: true
+        type: string
+      channels:
+        description: "כתובות ערוץ, שורה לכל ערוץ"
+        required: true
+        type: string
+
+permissions:
+  contents: read
+
+jobs:
+  list:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: tools
+        run: |
+          set -euo pipefail
+          python -m pip install --quiet --upgrade pip yt-dlp bgutil-ytdlp-pot-provider
+          yt-dlp --version
+      - name: pot
+        run: |
+          set -euo pipefail
+          git clone --quiet --depth 1 https://github.com/Brainicism/bgutil-ytdlp-pot-provider /tmp/bg
+          cd /tmp/bg/server
+          npm i --silent
+          npx tsc
+          nohup node /tmp/bg/server/build/main.js --port 4416 > /tmp/bg.log 2>&1 &
+          sleep 6
+          curl -s -m 10 http://127.0.0.1:4416/ping && echo " <- pot ready"
+      - name: warp
+        run: |
+          curl -fsSL https://pkg.cloudflareclient.com/pubkey.gpg | sudo gpg --yes --dearmor -o /usr/share/keyrings/cloudflare-warp-archive-keyring.gpg || true
+          echo "deb [signed-by=/usr/share/keyrings/cloudflare-warp-archive-keyring.gpg] https://pkg.cloudflareclient.com/ $(lsb_release -cs) main" | sudo tee /etc/apt/sources.list.d/cloudflare-client.list
+          sudo apt-get update -qq
+          sudo apt-get install -y cloudflare-warp
+          warp-cli --accept-tos registration new || true
+          warp-cli --accept-tos mode proxy || true
+          warp-cli --accept-tos proxy port 40000 || true
+          warp-cli --accept-tos connect || true
+          sleep 8
+          curl -s -m 20 -x socks5://127.0.0.1:40000 https://www.cloudflare.com/cdn-cgi/trace | grep -E "^(ip|warp)=" || true
+      - name: report
+        env:
+          CHANNELS: ${{ inputs.channels }}
+        run: |
+          set -uo pipefail
+          printf '%s\n' "$CHANNELS" | while IFS= read -r CH; do
+            [ -z "$CH" ] && continue
+            echo "=== CHANNEL $CH ==="
+            URL="${CH%/}/videos?view=0&sort=p&flow=grid"
+            timeout 180 yt-dlp --proxy socks5://127.0.0.1:40000 \
+              --extractor-args "youtubepot-bgutilhttp:base_url=http://127.0.0.1:4416" \
+              --js-runtimes node --flat-playlist --no-warnings --ignore-errors \
+              --playlist-end 60 \
+              --print "SORTP|%(id)s|%(view_count)s|%(title)s" "$URL" 2>&1 | grep -E "^SORTP\||ERROR" | head -70
+            sleep 2
+          done
