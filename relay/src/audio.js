@@ -419,12 +419,18 @@ async function createJob(env, request, url) {
 
 async function cancelJob(env, tag) {
   if (!TAG_RE.test(tag)) return json({ ok: false, error: 'מזהה לא תקין' }, 400);
-  const runs = await runsOf(env);
-  const run = findRun(runs, tag);
-  if (run && ACTIVE_STATUSES.includes(run.status)) {
-    await github(env, `/repos/${REPO}/actions/runs/${run.id}/cancel`, { method: 'POST' }).catch(
-      () => null,
-    );
+  // הריצה נוצרת שנייה או שתיים אחרי השליחה — מנסים כמה פעמים למצוא אותה.
+  for (let attempt = 0; attempt < 4; attempt += 1) {
+    const runs = await runsOf(env);
+    const run = findRun(runs, tag);
+    if (run && ACTIVE_STATUSES.includes(run.status)) {
+      await github(env, `/repos/${REPO}/actions/runs/${run.id}/cancel`, { method: 'POST' }).catch(
+        () => null,
+      );
+      return json({ ok: true });
+    }
+    if (run) break;
+    await new Promise((resolve) => setTimeout(resolve, 900));
   }
   return json({ ok: true });
 }
