@@ -36,6 +36,16 @@ on:
         required: false
         default: "192"
         type: string
+      mode:
+        description: "audio / video"
+        required: false
+        default: audio
+        type: string
+      video_height:
+        description: "גובה מרבי לוידאו (360/480/720/1080)"
+        required: false
+        default: "720"
+        type: string
 
 permissions:
   contents: write
@@ -48,7 +58,7 @@ jobs:
   fetch:
     name: הורדת שמע
     runs-on: ubuntu-latest
-    timeout-minutes: 30
+    timeout-minutes: 40
     steps:
       - name: משיכת הקוד
         uses: actions/checkout@v4
@@ -114,14 +124,16 @@ jobs:
           sleep 8
           curl -s -m 20 -x socks5://127.0.0.1:40000 https://www.cloudflare.com/cdn-cgi/trace | grep -E "^(ip|warp)=" || true
 
-      - name: הורדת השמע
+      - name: הורדת המדיה
         run: |
           bash scripts/gh_fetch.sh \
             "${{ inputs.url }}" \
             "${{ inputs.audio_format }}" \
             "${{ inputs.audio_quality }}" \
             out \
-            "${{ inputs.tag }}"
+            "${{ inputs.tag }}" \
+            "${{ inputs.mode }}" \
+            "${{ inputs.video_height }}"
 
       # גם אם ההורדה נכשלה אנחנו מעלים את התיקייה, כדי שאפשר יהיה לקבל
       # הודעת שגיאה אמיתית (error.json) במקום סתם "הריצה נכשלה".
@@ -161,13 +173,16 @@ jobs:
                   "ok": True,
                   "tag": os.environ.get("TAG", ""),
                   "video_id": data.get("video_id", ""),
-                  "title": data.get("title") or "שמע מיוטיוב",
+                  "title": data.get("title") or ("וידאו מיוטיוב" if data.get("kind") == "video" else "שמע מיוטיוב"),
                   "uploader": data.get("uploader") or "",
                   "duration": int(data.get("duration") or 0),
                   "file": data.get("file") or "",
                   "filesize": int(data.get("filesize") or 0),
                   "format": data.get("format") or os.environ.get("FMT", ""),
                   "quality": str(data.get("quality") or os.environ.get("QUALITY", "")),
+                  "kind": data.get("kind") or "audio",
+                  "width": int(data.get("width") or 0),
+                  "height": int(data.get("height") or 0),
               }
           else:
               if err.exists():

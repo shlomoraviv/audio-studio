@@ -35,15 +35,28 @@ const QUALITIES = [
   { id: '128', label: '128 kbps - חסכוני' },
   { id: '96', label: '96 kbps' },
 ];
+const MODES = [
+  { id: 'audio', label: 'שמע בלבד' },
+  { id: 'video', label: 'וידאו עם קול (MP4)' },
+];
+const VIDEO_QUALITIES = [
+  { id: '1080', label: '1080p - הכי חד' },
+  { id: '720', label: '720p - מומלץ' },
+  { id: '480', label: '480p - חסכוני' },
+  { id: '360', label: '360p - הכי קטן' },
+];
 const FORMAT_IDS = new Set(FORMATS.map((f) => f.id));
 const QUALITY_IDS = new Set(QUALITIES.map((q) => q.id));
-const MEDIA_RE = /\.(mp3|m4a|opus|wav|flac)$/i;
+const MODE_IDS = new Set(MODES.map((m) => m.id));
+const VIDEO_QUALITY_IDS = new Set(VIDEO_QUALITIES.map((q) => q.id));
+const MEDIA_RE = /\.(mp3|m4a|opus|wav|flac|mp4)$/i;
 const MIME_BY_EXT = {
   mp3: 'audio/mpeg',
   m4a: 'audio/mp4',
   opus: 'audio/ogg',
   wav: 'audio/wav',
   flac: 'audio/flac',
+  mp4: 'video/mp4',
 };
 const TAG_RE = /^[A-Za-z0-9_-]{6,48}$/;
 const ACTIVE_STATUSES = ['queued', 'requested', 'waiting', 'pending', 'in_progress'];
@@ -190,24 +203,28 @@ async function stateOf(env, tag) {
     const media = rel.assets.find((a) => MEDIA_RE.test(a.name));
     const meta = rel.body;
     const name = meta.file || media?.name || '';
+    const kind = meta.kind === 'video' || /\.mp4$/i.test(name) ? 'video' : 'audio';
     return {
       ok: true,
       state: 'done',
       tag,
       percent: 100,
       phase: 'done',
+      kind,
       title: meta.title || rel.name || '',
       uploader: meta.uploader || '',
       duration: Number(meta.duration) || 0,
       format: meta.format || '',
       quality: meta.quality || '',
+      height: Number(meta.height) || 0,
+      width: Number(meta.width) || 0,
       filename: name,
       filesize: Number(meta.filesize) || media?.size || 0,
       size_text: humanSize(Number(meta.filesize) || media?.size || 0),
       video_id: meta.video_id || '',
       file: `/audio/file?id=${encodeURIComponent(tag)}`,
       stream: `/audio/stream?id=${encodeURIComponent(tag)}`,
-      message: 'הקובץ מוכן — מורידים אותו עכשיו',
+      message: kind === 'video' ? 'הסרטון מוכן — אפשר לצפות בו או להוריד' : 'הקובץ מוכן — אפשר לצפות בו או להוריד',
     };
   }
 
@@ -330,6 +347,10 @@ async function createJob(env, request, url) {
 
   const format = FORMAT_IDS.has(String(payload.format)) ? String(payload.format) : 'mp3';
   const quality = QUALITY_IDS.has(String(payload.quality)) ? String(payload.quality) : '192';
+  const mode = MODE_IDS.has(String(payload.mode)) ? String(payload.mode) : 'audio';
+  const videoHeight = VIDEO_QUALITY_IDS.has(String(payload.height ?? payload.video_height))
+    ? String(payload.height ?? payload.video_height)
+    : '720';
 
   if (!env.GITHUB_TOKEN) {
     return json({ ok: false, error: 'הסוכן בענן לא מוגדר כרגע — חסר טוקן GitHub בשרת.' }, 503);
@@ -356,6 +377,8 @@ async function createJob(env, request, url) {
           url: `https://www.youtube.com/watch?v=${id}`,
           audio_format: format,
           audio_quality: quality,
+          mode,
+          video_height: videoHeight,
         },
       }),
     },
@@ -381,6 +404,8 @@ async function createJob(env, request, url) {
       video_id: id,
       format,
       quality,
+      kind: mode,
+      height: mode === 'video' ? Number(videoHeight) : 0,
       state: 'queued',
       percent: 0,
       mode: 'github',
@@ -620,8 +645,11 @@ async function library(env) {
     const media = rel.assets.find((a) => MEDIA_RE.test(a.name));
     if (!media) continue;
     const tag = rel.tag.replace(/^aud-/, '');
+    const kind = rel.body.kind === 'video' || /\.mp4$/i.test(media.name) ? 'video' : 'audio';
     items.push({
       tag,
+      kind,
+      height: Number(rel.body.height) || 0,
       title: rel.body.title || rel.name || media.name,
       uploader: rel.body.uploader || '',
       duration: Number(rel.body.duration) || 0,
@@ -730,9 +758,11 @@ export async function handleAudio(request, env, url) {
         ok: true,
         formats: FORMATS,
         qualities: QUALITIES,
+        modes: MODES,
+        video_qualities: VIDEO_QUALITIES,
         ffmpeg: true,
         server_mode: true,
-        settings: { default_format: 'mp3', default_quality: '192' },
+        settings: { default_format: 'mp3', default_quality: '192', default_mode: 'audio', default_video_height: '720' },
         gh: { enabled: true, repo: REPO, workflow: WORKFLOW, ready: Boolean(env.GITHUB_TOKEN) },
         can_download_locally: true,
         filter_detected: false,

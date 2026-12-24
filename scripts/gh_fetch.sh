@@ -1,18 +1,23 @@
 #!/usr/bin/env bash
 # ---------------------------------------------------------------------------
-# הורדת שמע מיוטיוב בתוך runner של GitHub Actions.
+# הורדת שמע או וידאו מיוטיוב בתוך runner של GitHub Actions.
 #
 # הרשת של המשתמש מסוננת, ולכן ההורדה מתבצעת כאן ומחזירה קובץ אמיתי.
 # הסקריפט:
 #   1. יורד דרך כתובת יציאה של Cloudflare WARP (מכונות GitHub נחסמות
 #      על ידי יוטיוב "Sign in to confirm you're not a bot").
 #   2. מוסיף PO Token משרת ה-bgutil שרץ לצדו — בלעדיו יוטיוב לא מוסרת מדיה.
-#   3. אם סבב נכשל — מחליף זהות WARP (כתובת יציאה חדשה) ומנסה שוב.
-#   4. מאמת עם ffprobe שיש באמת ערוץ שמע (כדי לפסול קליפ דמה).
+#   3. עובד בסבבים: בכל סבב מנסה כמה לקוחות של יוטיוב (player client)
+#      שונים, ואם כולם נכשלים מחליף זהות WARP (כתובת יציאה חדשה).
+#      יוטיוב דוחה חלק מכתובות היציאה — החלפת הכתובת היא שמוציאה מסבב תקוע.
+#   4. מאמת עם ffprobe שיש באמת ערוץ שמע (ולסרטון — גם ערוץ וידאו),
+#      כדי לפסול קליפ דמה או קובץ שנחתך.
 #   5. כותב meta.json (הצלחה) או error.json (כשל) — האתר קורא אותם.
 #
 # שימוש:
-#   gh_fetch.sh <url> <format> <quality> <outdir> <tag>
+#   gh_fetch.sh <url> <format> <quality> <outdir> <tag> [mode] [height]
+#     mode    = audio (ברירת מחדל) או video
+#     height  = גובה מרבי לוידאו (360/480/720/1080)
 # ---------------------------------------------------------------------------
 set -uo pipefail
 
@@ -21,11 +26,25 @@ FMT="${2:-mp3}"
 QUALITY="${3:-192}"
 OUTDIR="${4:-out}"
 TAG="${5:-}"
+MODE="${6:-audio}"
+HEIGHT="${7:-720}"
+
+MODE="$(printf '%s' "${MODE:-audio}" | tr '[:upper:]' '[:lower:]')"
+[ "$MODE" = "video" ] || MODE="audio"
+case "$HEIGHT" in
+  144|240|360|480|720|1080|1440|2160) ;;
+  *) HEIGHT="720" ;;
+esac
 
 PROXY="${GH_FETCH_PROXY:-socks5://127.0.0.1:40000}"
 POT="--extractor-args youtubepot-bgutilhttp:base_url=http://127.0.0.1:4416"
-ROUNDS="${GH_FETCH_ROUNDS:-4}"
+ROUNDS="${GH_FETCH_ROUNDS:-8}"
+ATTEMPTS="${GH_FETCH_ATTEMPTS:-2}"
 WORKDIR="$(mktemp -d)"
+
+# לקוחות יוטיוב שמתחלפים בין הניסיונות. הראשון הוא ברירת המחדל של yt-dlp
+# (tv) — הוא הכי אמין כשה-IP של WARP מתקבל; האחרים משמשים גיבוי.
+CLIENTS=("" "web_safari" "android_vr" "ios" "tv_simply" "mweb")
 
 mkdir -p "$OUTDIR"
 
@@ -54,8 +73,11 @@ if [ -z "$VID" ]; then
   fail "לא זוהה מזהה סרטון בקישור שסופק." "$URL"
 fi
 
-echo "🎬 מזהה הסרטון: $VID"
-echo "🎚  פורמט: $FMT @ ${QUALITY}k"
+if [ "$MODE" = "video" ]; then
+  echo "🎬 מזהה הסרטון: $VID · וידאו MP4 עד ${HEIGHT}p"
+else
+  echo "🎬 מזהה הסרטון: $VID · שמע $FMT @ ${QUALITY}k"
+fi
 
 # ---------------------------------------------------------------- WARP
 # כל סבב אחרי הראשון מקבל זהות WARP חדשה וכתובת יציאה חדשה: יוטיוב מסרבת
@@ -71,8 +93,8 @@ rotate() {
   warp-cli --accept-tos mode proxy >/dev/null 2>&1
   warp-cli --accept-tos proxy port 40000 >/dev/null 2>&1
   warp-cli --accept-tos connect >/dev/null 2>&1
-  sleep 7
-  curl -s -m 12 -x "$PROXY" https://www.cloudflare.com/cdn-cgi/trace 2>/dev/null | grep -E "^ip=" || true
+  sleep 5
+  curl -s -m 8 -x "$PROXY" https://www.cloudflare.com/cdn-cgi/trace 2>/dev/null | grep -E "^ip=" || true
 }
 
 # קוקיז: הפתרון התקני של יט-דל כשהבקשה מגיעה מכתובת IP של שרת
@@ -85,84 +107,155 @@ else
   echo "ℹ️  אין קובץ קוקיז — נשען על WARP ו-PO Token"
 fi
 
+# האם הקובץ שהתקבל תקין? מחזיר 0 אם כן, ומדפיס הודעה قصרה אחרת.
+verify_media() {
+  local file="$1"
+  python3 - "$file" <<'PY'
+import json, subprocess, sys
+
+path = sys.argv[1]
+probe = subprocess.run(
+    ["ffprobe", "-v", "error", "-show_entries",
+     "stream=codec_type,codec_name,width,height",
+     "-show_entries", "format=duration", "-of", "json", path],
+    capture_output=True, text=True)
+try:
+    data = json.loads(probe.stdout or "{}")
+except Exception:
+    data = {}
+streams = data.get("streams") or []
+has_audio = any(s.get("codec_type") == "audio" for s in streams)
+has_video = any(s.get("codec_type") == "video" for s in streams)
+duration = float((data.get("format") or {}).get("duration") or 0)
+print(f"audio={has_audio} video={has_video} duration={duration:.0f}")
+sys.exit(0 if (has_audio and duration > 1) else 3)
+PY
+}
+
 LAST_ERR=""
 FOUND=""
+SUCCESS=0
+ATTEMPT_N=0
 
 for ROUND in $(seq 1 "$ROUNDS"); do
   [ "$ROUND" -gt 1 ] && rotate
   echo ""
   echo "──── סבב $ROUND מתוך $ROUNDS"
 
-  rm -rf "$WORKDIR"; mkdir -p "$WORKDIR"
-  rm -f "$OUTDIR"/"$VID".* "$OUTDIR"/*.part "$OUTDIR"/*.ytdl "$OUTDIR"/*.json 2>/dev/null
+  for TRY in $(seq 1 "$ATTEMPTS"); do
+    ATTEMPT_N=$((ATTEMPT_N + 1))
+    CLIENT="${CLIENTS[$(( (ATTEMPT_N - 1) % ${#CLIENTS[@]} ))]}"
+    echo "  ▸ ניסיון $ATTEMPT_N (לקוח: ${CLIENT:-ברירת מחדל})"
 
-  ARGS=(
-    --newline
-    --no-warnings
-    --no-playlist
-    --retries 2
-    --fragment-retries 5
-    --socket-timeout 25
-    --concurrent-fragments 4
-    --write-info-json
-    --extract-audio
-    --audio-format "$FMT"
-    --audio-quality "${QUALITY}K"
-    -f "ba[ext=m4a]/ba/b"
-    -o "$WORKDIR/%(id)s.%(ext)s"
-  )
-  # הורדה דרך היציאה של WARP — רק אם warp-cli מותקן ורץ
-  if command -v warp-cli >/dev/null 2>&1; then
-    ARGS=(--proxy "$PROXY" "${ARGS[@]}")
-  fi
-  # PO Token משרת ה-bgutil המקומי — מה שמוציא את זרמי המדיה מיוטיוב
-  if curl -s -m 3 http://127.0.0.1:4416/ping >/dev/null 2>&1; then
-    ARGS+=($POT)
-  fi
-  # --js-runtimes: ל-yt-dlp דרוש מנוע JavaScript לחילוץ מלא מיוטיוב
-  if command -v node >/dev/null 2>&1; then
-    ARGS+=(--js-runtimes node)
-  fi
-  if [ ${#COOKIE_ARGS[@]} -gt 0 ]; then
-    ARGS+=("${COOKIE_ARGS[@]}")
-  fi
+    rm -rf "$WORKDIR"; mkdir -p "$WORKDIR"
+    rm -f "$OUTDIR"/"$VID".* "$OUTDIR"/*.part "$OUTDIR"/*.ytdl "$OUTDIR"/*.json 2>/dev/null
 
-  LOG="$(mktemp)"
-  timeout 420 yt-dlp "${ARGS[@]}" "$URL" >"$LOG" 2>&1
-  RC=$?
-  echo "סטטוס yt-dlp: $RC"
+    ARGS=(
+      --newline
+      --no-warnings
+      --no-playlist
+      --retries 2
+      --fragment-retries 5
+      --socket-timeout 25
+      --concurrent-fragments 4
+      --write-info-json
+      -o "$WORKDIR/%(id)s.%(ext)s"
+    )
 
-  # הקובץ המומר לפי הפורמט המבוקש עדיף; אם ההמרה נכשלה עדיין אפשר לקחת
-  # את הזרם שהורד.
-  MEDIA=""
-  if [ -s "$WORKDIR/$VID.$FMT" ]; then
-    MEDIA="$WORKDIR/$VID.$FMT"
-  else
-    MEDIA="$(find "$WORKDIR" -maxdepth 1 -type f -name "$VID.*" \
-             ! -name '*.json' ! -name '*.part' ! -name '*.ytdl' | head -1)"
-  fi
+    if [ "$MODE" = "video" ]; then
+      # וידאו + שמע באותו קובץ MP4, בגובה המבוקש ומטה.
+      ARGS+=(
+        --merge-output-format mp4
+        -f "bv*[height<=${HEIGHT}][ext=mp4]+ba[ext=m4a]/bv*[height<=${HEIGHT}]+ba/b[height<=${HEIGHT}]/b"
+      )
+    else
+      ARGS+=(
+        --extract-audio
+        --audio-format "$FMT"
+        --audio-quality "${QUALITY}K"
+        -f "ba[ext=m4a]/ba/b"
+      )
+    fi
 
-  if [ -n "$MEDIA" ] && [ -s "$MEDIA" ]; then
-    cp "$MEDIA" "$OUTDIR/"
-    cp "$WORKDIR/$VID.info.json" "$OUTDIR/" 2>/dev/null || true
-    echo "$ROUND" > "$OUTDIR/.client"
-    FOUND="$OUTDIR/$(basename "$MEDIA")"
-    echo "✅ ההורדה הסתיימה: $(basename "$MEDIA") ($(stat -c%s "$FOUND") בייט)"
-    break
-  fi
+    # הורדה דרך היציאה של WARP — רק אם warp-cli מותקן ורץ
+    if command -v warp-cli >/dev/null 2>&1; then
+      ARGS=(--proxy "$PROXY" "${ARGS[@]}")
+    fi
+    # PO Token משרת ה-bgutil המקומי — מה שמוציא את זרמי המדיה מיוטיוב
+    if curl -s -m 3 http://127.0.0.1:4416/ping >/dev/null 2>&1; then
+      ARGS+=($POT)
+    fi
+    # --js-runtimes: ל-yt-dlp דרוש מנוע JavaScript לחילוץ מלא מיוטיוב
+    if command -v node >/dev/null 2>&1; then
+      ARGS+=(--js-runtimes node)
+    fi
+    # לקוח יוטיוב מתחלף — נותן זווית אחרת לאותה כתובת יציאה
+    if [ -n "$CLIENT" ]; then
+      ARGS+=(--extractor-args "youtube:player_client=$CLIENT")
+    fi
+    if [ ${#COOKIE_ARGS[@]} -gt 0 ]; then
+      ARGS+=("${COOKIE_ARGS[@]}")
+    fi
 
-  LAST_ERR="$(tail -n 8 "$LOG")"
-  echo "⚠️  הסבב $ROUND נכשל:"
-  echo "$LAST_ERR" | sed 's/^/     /'
-  rm -f "$LOG"
+    LOG="$(mktemp)"
+    timeout 420 yt-dlp "${ARGS[@]}" "$URL" >"$LOG" 2>&1
+    RC=$?
+    echo "  סטטוס yt-dlp: $RC"
+
+    # הקובץ המומר לפי הפורמט המבוקש עדיף; אם ההמרה נכשלה עדיין אפשר לקחת
+    # את הזרם שהורד.
+    MEDIA=""
+    if [ "$MODE" = "video" ]; then
+      if [ -s "$WORKDIR/$VID.mp4" ]; then
+        MEDIA="$WORKDIR/$VID.mp4"
+      else
+        MEDIA="$(find "$WORKDIR" -maxdepth 1 -type f \( -name "$VID.mp4" -o -name "$VID.webm" -o -name "$VID.mkv" \) | head -1)"
+      fi
+    else
+      if [ -s "$WORKDIR/$VID.$FMT" ]; then
+        MEDIA="$WORKDIR/$VID.$FMT"
+      else
+        MEDIA="$(find "$WORKDIR" -maxdepth 1 -type f -name "$VID.*" \
+                 ! -name '*.json' ! -name '*.part' ! -name '*.ytdl' | head -1)"
+      fi
+    fi
+
+    if [ -n "$MEDIA" ] && [ -s "$MEDIA" ]; then
+      CHECK="$(verify_media "$MEDIA")"
+      VRC=$?
+      echo "  בדיקת קובץ: $CHECK"
+      if [ "$VRC" -eq 0 ]; then
+        if [ "$MODE" = "video" ] && ! printf '%s' "$CHECK" | grep -q "video=True"; then
+          echo "  ⚠️  הסרטון שהתקבל בלי ערוץ וידאו — ממשיכים לניסיון הבא"
+        else
+          cp "$MEDIA" "$OUTDIR/"
+          cp "$WORKDIR/$VID.info.json" "$OUTDIR/" 2>/dev/null || true
+          echo "$ATTEMPT_N" > "$OUTDIR/.client"
+          FOUND="$OUTDIR/$(basename "$MEDIA")"
+          SUCCESS=1
+          echo "  ✅ ההורדה הסתיימה: $(basename "$MEDIA") ($(stat -c%s "$FOUND") בייט)"
+          break
+        fi
+      fi
+      LAST_ERR="$(tail -n 8 "$LOG")"
+    else
+      LAST_ERR="$(tail -n 8 "$LOG")"
+    fi
+
+    echo "  ⚠️  הניסיון $ATTEMPT_N נכשל:"
+    echo "$LAST_ERR" | sed 's/^/       /'
+    rm -f "$LOG"
+  done
+
+  [ "$SUCCESS" -eq 1 ] && break
 done
 
 # אם הסיבה היא דרישת האימות של יוטיוב מול כתובות IP של שרתים,
 # מחזירים הודעה שאפשר לפעול לפיה במקום סתם "נכשל".
-if [ -z "$FOUND" ]; then
+if [ -z "$FOUND" ] || [ "$SUCCESS" -ne 1 ]; then
   if printf '%s' "$LAST_ERR" | grep -qiE \
       "not a bot|LOGIN_REQUIRED|Sign in to confirm|cookies"; then
-    fail "יוטיוב דרשה אימות אנושי מכתובת של שרת. הוסיפו קובץ קוקיז של דפדפן מחובר (הסוד YT_COOKIES) ונסו שוב." "$LAST_ERR"
+    fail "יוטיוב דחתה את כל הניסיונות האוטומטיים (בדיקת אנוש). זה קורה מדי פעם — לחצו על \"נסה שוב\" בעוד רגע." "$LAST_ERR"
   fi
   fail "כל שיטות החילוץ נכשלו מול יוטיוב." "$LAST_ERR"
 fi
@@ -172,13 +265,29 @@ if [ ! -s "$FOUND" ]; then
 fi
 
 # ---------------------------------------------------------------------------
-# אימות: האם יש באמת ערוץ שמע? זה החלק שמפסל קליפי דמה.
+# אימות סופי: אורך, וערוץ שמע אמיתי (זה החלק שמפסל קליפי דמה).
 # ---------------------------------------------------------------------------
 AUDIO_CODEC="$(ffprobe -v error -select_streams a:0 \
   -show_entries stream=codec_name -of csv=p=0 "$FOUND" 2>/dev/null | head -1)"
 
 if [ -z "$AUDIO_CODEC" ]; then
   fail "לקובץ שהתקבל אין ערוץ שמע — כנראה קליפ דמה ולא הסרטון האמיתי." "$FOUND"
+fi
+
+if [ "$MODE" = "video" ]; then
+  VIDEO_INFO="$(ffprobe -v error -select_streams v:0 \
+    -show_entries stream=codec_name,width,height -of csv=p=0 "$FOUND" 2>/dev/null | head -1)"
+  VIDEO_CODEC="$(printf '%s' "$VIDEO_INFO" | cut -d, -f1)"
+  VIDEO_W="$(printf '%s' "$VIDEO_INFO" | cut -d, -f2)"
+  VIDEO_H="$(printf '%s' "$VIDEO_INFO" | cut -d, -f3)"
+  if [ -z "$VIDEO_CODEC" ]; then
+    fail "הסרטון שהתקבל אינו מכיל ערוץ וידאו." "$FOUND"
+  fi
+  echo "🎞  וידאו: $VIDEO_CODEC ${VIDEO_W}x${VIDEO_H} · שמע: $AUDIO_CODEC"
+else
+  VIDEO_CODEC=""
+  VIDEO_W=""
+  VIDEO_H=""
 fi
 
 MEDIA_DUR="$(ffprobe -v error -show_entries format=duration \
@@ -211,10 +320,12 @@ fi
 # ---------------------------------------------------------------------------
 # מטא-דאטה שהאתר קורא כדי לשמור את הקובץ בשם הנכון
 # ---------------------------------------------------------------------------
-python3 - "$OUTDIR" "$FOUND" "$VID" "$AUDIO_CODEC" "$(cat "$OUTDIR/.client" 2>/dev/null || echo '?')" "$FMT" "$QUALITY" "$TAG" <<'PY'
+python3 - "$OUTDIR" "$FOUND" "$VID" "$AUDIO_CODEC" "$(cat "$OUTDIR/.client" 2>/dev/null || echo '?')" "$FMT" "$QUALITY" "$TAG" "$MODE" "$VIDEO_CODEC" "$VIDEO_W" "$VIDEO_H" <<'PY'
 import glob, json, pathlib, sys
 
-outdir, found, vid, codec, client, fmt, quality, tag = sys.argv[1:9]
+(outdir, found, vid, acodec, client, fmt, quality, tag, mode,
+ vcodec, vw, vh) = sys.argv[1:13]
+
 info = {}
 files = glob.glob(f"{outdir}/*.info.json")
 if files:
@@ -224,6 +335,7 @@ if files:
         info = {}
 
 media = pathlib.Path(found)
+kind = "video" if mode == "video" else "audio"
 meta = {
     "ok": True,
     "tag": tag,
@@ -233,11 +345,16 @@ meta = {
     "duration": int(info.get("duration") or 0),
     "file": media.name,
     "filesize": media.stat().st_size,
-    "audio_codec": codec,
-    "format": fmt,
+    "kind": kind,
+    "audio_codec": acodec,
+    "format": "mp4" if kind == "video" else fmt,
     "quality": str(quality),
     "client": client,
 }
+if kind == "video":
+    meta["video_codec"] = vcodec
+    meta["width"] = int(vw or 0)
+    meta["height"] = int(vh or 0)
 pathlib.Path(outdir, "meta.json").write_text(
     json.dumps(meta, ensure_ascii=False, indent=2), encoding="utf-8"
 )

@@ -19,6 +19,8 @@ const state = {
   info: null,
   formats: "mp3",
   quality: "192",
+  mode: "audio",
+  videoHeight: "720",
   jobs: new Map(),
   timers: new Map(),
   analyzedUrl: "",
@@ -80,13 +82,20 @@ function applyStoredPrefs() {
     if (p && typeof p === "object") {
       if (p.format) state.formats = String(p.format);
       if (p.quality) state.quality = String(p.quality);
+      if (p.mode) state.mode = String(p.mode);
+      if (p.videoHeight) state.videoHeight = String(p.videoHeight);
     }
   } catch { /* localStorage לא זמין — נשארים בברירת מחדל */ }
 }
 
 function saveStoredPrefs() {
   try {
-    localStorage.setItem(PREFS_KEY, JSON.stringify({ format: state.formats, quality: state.quality }));
+    localStorage.setItem(PREFS_KEY, JSON.stringify({
+      format: state.formats,
+      quality: state.quality,
+      mode: state.mode,
+      videoHeight: state.videoHeight,
+    }));
   } catch { /* ignore */ }
 }
 
@@ -132,10 +141,14 @@ function initSettings() {
   document.addEventListener("keydown", (e) => { if (e.key === "Escape") close(); });
 
   $("#saveSettings").addEventListener("click", () => {
+    const mode = $("#setDefaultMode")?.value;
     const fmt = $("#setDefaultFormat").value;
     const q = $("#setDefaultQuality").value;
+    const vh = $("#setDefaultVideoHeight")?.value;
+    if (mode) state.mode = mode;
     if (fmt) state.formats = fmt;
     if (q) state.quality = q;
+    if (vh) state.videoHeight = vh;
     saveStoredPrefs();
     toast("ההעדפות נשמרו");
     close();
@@ -144,18 +157,30 @@ function initSettings() {
 }
 
 function fillSettings() {
+  const modeSel = $("#setDefaultMode");
   const fmtSel = $("#setDefaultFormat");
   const qSel = $("#setDefaultQuality");
+  const vhSel = $("#setDefaultVideoHeight");
+  const modes = state.config?.modes || FALLBACK_CONFIG.modes;
   const formats = state.config?.formats || [];
   const qualities = state.config?.qualities || [];
+  const videoQualities = state.config?.video_qualities || FALLBACK_CONFIG.video_qualities;
+  if (modeSel && !modeSel.options.length) {
+    modeSel.innerHTML = modes.map((m) => `<option value="${escapeHtml(m.id)}">${escapeHtml(m.label)}</option>`).join("");
+  }
   if (!fmtSel.options.length) {
     fmtSel.innerHTML = formats.map((f) => `<option value="${escapeHtml(f.id)}">${escapeHtml(f.label)}</option>`).join("");
   }
   if (!qSel.options.length) {
     qSel.innerHTML = qualities.map((q) => `<option value="${escapeHtml(q.id)}">${escapeHtml(q.label)}</option>`).join("");
   }
+  if (vhSel && !vhSel.options.length) {
+    vhSel.innerHTML = videoQualities.map((v) => `<option value="${escapeHtml(v.id)}">${escapeHtml(v.label)}</option>`).join("");
+  }
+  if (modeSel) modeSel.value = state.mode;
   fmtSel.value = state.formats;
   qSel.value = state.quality;
+  if (vhSel) vhSel.value = state.videoHeight;
 }
 
 /* --------------------------------------------------------- טעינת הגדרות */
@@ -175,6 +200,16 @@ const FALLBACK_CONFIG = {
     { id: "128", label: "128 kbps - חסכוני" },
     { id: "96", label: "96 kbps" },
   ],
+  modes: [
+    { id: "audio", label: "שמע בלבד" },
+    { id: "video", label: "וידאו עם קול (MP4)" },
+  ],
+  video_qualities: [
+    { id: "1080", label: "1080p - הכי חד" },
+    { id: "720", label: "720p - מומלץ" },
+    { id: "480", label: "480p - חסכוני" },
+    { id: "360", label: "360p - הכי קטן" },
+  ],
   settings: { default_format: "mp3", default_quality: "192" },
   gh: { enabled: true, repo: "shlomoraviv/audio-studio", workflow: "download.yml", ready: false },
   filter_detected: false,
@@ -192,32 +227,33 @@ async function loadConfig() {
 function renderSegments() {
   const formats = state.config?.formats || [];
   const qualities = state.config?.qualities || [];
+  const modes = state.config?.modes || FALLBACK_CONFIG.modes;
+  const videoQualities = state.config?.video_qualities || FALLBACK_CONFIG.video_qualities;
 
-  const fmtBox = $("#formatSeg");
-  if (fmtBox) {
-    fmtBox.innerHTML = "";
-    formats.forEach((f) => {
+  const makeSeg = (boxId, items, current, onPick) => {
+    const box = $("#" + boxId);
+    if (!box) return;
+    box.innerHTML = "";
+    items.forEach((item) => {
       const b = document.createElement("button");
       b.type = "button";
-      b.textContent = f.label;
-      b.className = f.id === state.formats ? "is-active" : "";
-      b.addEventListener("click", () => { state.formats = f.id; renderSegments(); });
-      fmtBox.appendChild(b);
+      b.textContent = item.label;
+      b.className = item.id === current ? "is-active" : "";
+      b.addEventListener("click", () => { onPick(item.id); renderSegments(); });
+      box.appendChild(b);
     });
-  }
+  };
 
-  const qBox = $("#qualitySeg");
-  if (qBox) {
-    qBox.innerHTML = "";
-    qualities.forEach((q) => {
-      const b = document.createElement("button");
-      b.type = "button";
-      b.textContent = q.label;
-      b.className = q.id === state.quality ? "is-active" : "";
-      b.addEventListener("click", () => { state.quality = q.id; renderSegments(); });
-      qBox.appendChild(b);
-    });
-  }
+  makeSeg("modeSeg", modes, state.mode, (id) => { state.mode = id; saveStoredPrefs(); });
+  makeSeg("formatSeg", formats, state.formats, (id) => { state.formats = id; saveStoredPrefs(); });
+  makeSeg("qualitySeg", qualities, state.quality, (id) => { state.quality = id; saveStoredPrefs(); });
+  makeSeg("videoQualitySeg", videoQualities, state.videoHeight, (id) => {
+    state.videoHeight = id; saveStoredPrefs();
+  });
+
+  const isVideo = state.mode === "video";
+  $$("[data-group=audio]").forEach((el) => { el.hidden = isVideo; });
+  $$("[data-group=video]").forEach((el) => { el.hidden = !isVideo; });
 }
 
 function renderBanner() {
@@ -314,19 +350,41 @@ function renderPreview() {
       </p>
 
       <div class="controls">
-        <div class="control-group"><label>פורמט</label><div class="segmented" id="formatSeg"></div></div>
-        <div class="control-group"><label>איכות</label><div class="segmented" id="qualitySeg"></div></div>
+        <div class="control-group">
+          <label>מה מורידים</label>
+          <div class="segmented" id="modeSeg"></div>
+        </div>
+        <div class="control-group" data-group="audio">
+          <label>פורמט</label>
+          <div class="segmented" id="formatSeg"></div>
+        </div>
+        <div class="control-group" data-group="audio">
+          <label>איכות</label>
+          <div class="segmented" id="qualitySeg"></div>
+        </div>
+        <div class="control-group" data-group="video" hidden>
+          <label>איכות הווידאו</label>
+          <div class="segmented" id="videoQualitySeg"></div>
+        </div>
       </div>
+
+      <p class="hint mode-hint" id="modeHint"></p>
 
       <div class="preview-actions">
         <button class="primary-btn big" id="downloadBtn">
           <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"/><path d="M7 10l5 5 5-5"/><path d="M12 15V3"/></svg>
-          הורד עכשיו
+          הכן את הקובץ
         </button>
       </div>
     </div>`;
 
   renderSegments();
+  const hintEl = $("#modeHint");
+  if (hintEl) {
+    hintEl.textContent = state.mode === "video"
+      ? "הסרטון יורד כקובץ MP4 עם קול, באיכות שתבחר. אחרי שהוא מוכן אפשר לצפות בו ישר בדף או להוריד למחשב."
+      : "השמע יורד בפורמט ובאיכות שתבחר. אחרי שהוא מוכן אפשר להאזין לו ישר בדף או להוריד למחשב.";
+  }
   $("#downloadBtn").addEventListener("click", startDownload);
 }
 
@@ -341,6 +399,8 @@ function normalizeJob(job) {
   j.mode = "github";
   j.format = j.format || j.audio_format || "mp3";
   j.quality = j.quality || j.audio_quality || "192";
+  j.kind = j.kind === "video" || String(j.format || "").toLowerCase() === "mp4" ? "video" : "audio";
+  j.height = Number(j.height) || 0;
   j.created_at = Number(j.created_at) || Date.now() / 1000;
   if (j.filesize && !j.size_text) j.size_text = humanSize(j.filesize);
   return j;
@@ -359,6 +419,8 @@ async function startDownload() {
         url: state.analyzedUrl,
         format: state.formats,
         quality: state.quality,
+        mode: state.mode,
+        height: state.videoHeight,
       }),
     });
   } catch (err) {
@@ -375,10 +437,13 @@ async function startDownload() {
 
   const job = normalizeJob({
     ...res.job,
+    url: res.job.url || state.analyzedUrl,
     title: state.info?.title || "",
     uploader: state.info?.uploader || "",
     duration: state.info?.duration || 0,
     video_id: res.job.video_id || state.info?.video_id || "",
+    kind: res.job.kind || state.mode,
+    height: res.job.height || (state.mode === "video" ? Number(state.videoHeight) : 0),
   });
   addJob(job);
   toast("ההורדה נשלחה לסוכן ה-GitHub — זה לוקח דקה או שתיים");
@@ -444,6 +509,8 @@ function updateJob(jobId, st) {
     if (st.filesize) { job.filesize = st.filesize; job.size_text = humanSize(st.filesize); }
     if (st.format) job.format = st.format;
     if (st.quality) job.quality = st.quality;
+    if (st.kind) job.kind = st.kind;
+    if (st.height) job.height = Number(st.height) || 0;
     if (st.video_id) job.video_id = st.video_id;
     if (st.error) job.error = st.error;
     if (st.detail) job.detail = st.detail;
@@ -521,14 +588,17 @@ function renderQueue() {
     if (!root) return;
     const cancel = root.querySelector("[data-act=cancel]");
     const del = root.querySelector("[data-act=delete]");
+    const retry = root.querySelector("[data-act=retry]");
     if (cancel) cancel.addEventListener("click", () => cancelJob(job.id));
     if (del) del.addEventListener("click", () => deleteJob(job.id));
+    if (retry) retry.addEventListener("click", () => retryJob(job.id));
   });
 }
 
 function jobCard(job) {
   const active = job.state === "running" || job.state === "queued";
   const indeterminate = active && (!job.percent || job.percent <= 0);
+  const isVideo = job.kind === "video" || String(job.format || "").toLowerCase() === "mp4";
   const badgeMode = `<span class="badge remote">סוכן GitHub</span>`;
 
   const stateBadge = {
@@ -540,6 +610,14 @@ function jobCard(job) {
   const fileUrl = `${WORKER}/audio/file?id=${encodeURIComponent(job.id)}`;
   const streamUrl = `${WORKER}/audio/stream?id=${encodeURIComponent(job.id)}`;
 
+  const qualityText = isVideo
+    ? `MP4${job.height ? " · " + job.height + "p" : ""}`
+    : `${escapeHtml((job.format || "").toUpperCase())}${job.quality ? " · " + escapeHtml(job.quality) + " kbps" : ""}`;
+
+  const player = isVideo
+    ? `<video class="job-video" controls preload="metadata" playsinline src="${streamUrl}"></video>`
+    : `<audio controls preload="metadata" src="${streamUrl}"></audio>`;
+
   return `
   <div class="job state-${job.state}" id="job-${escapeHtml(job.id)}">
     <div class="job-top">
@@ -550,8 +628,9 @@ function jobCard(job) {
         <p class="job-title">${escapeHtml(job.title || job.message || "מכין את ההורדה…")}</p>
         <p class="job-sub">
           ${badgeMode}${stateBadge}
+          ${isVideo ? `<span class="badge video">וידאו</span>` : ""}
           ${job.uploader ? `<span>${escapeHtml(job.uploader)}</span>` : ""}
-          <span>${escapeHtml((job.format || "").toUpperCase())}${job.quality ? " · " + escapeHtml(job.quality) + " kbps" : ""}</span>
+          <span>${qualityText}</span>
           ${job.size_text && job.size_text !== "—" ? `<span>${escapeHtml(job.size_text)}</span>` : ""}
         </p>
       </div>
@@ -568,11 +647,14 @@ function jobCard(job) {
 
     ${job.error ? `<pre class="job-error">${escapeHtml(job.error)}${job.detail ? "\n" + escapeHtml(job.detail) : ""}</pre>` : ""}
 
+    ${job.state === "done" ? player : ""}
+
     <div class="job-actions">
       ${job.state === "done"
-        ? `<a class="primary-btn" style="text-decoration:none" href="${fileUrl}">⬇ הורד את הקובץ</a>
-           <audio controls preload="none" src="${streamUrl}"></audio>`
+        ? `<a class="primary-btn" style="text-decoration:none" href="${fileUrl}">⬇ הורד למחשב</a>
+           <a class="ghost-btn" style="text-decoration:none" href="${streamUrl}" target="_blank" rel="noopener">${isVideo ? "פתיחה בנגן מלא" : "האזנה בכרטיסייה"}</a>`
         : ""}
+      ${job.state === "error" ? `<button class="ghost-btn" data-act="retry">נסה שוב</button>` : ""}
       ${active ? `<button class="ghost-btn" data-act="cancel">בטל</button>` : ""}
       ${!active ? `<button class="ghost-btn" data-act="delete">הסר</button>` : ""}
     </div>
@@ -594,6 +676,55 @@ function deleteJob(id) {
   state.jobs.delete(id);
   saveJobs();
   renderQueue();
+}
+
+/** שולח מחדש הורדה שנכשלה — באותם פורמט, איכות ובחירות. */
+async function retryJob(id) {
+  const job = state.jobs.get(id);
+  if (!job) return;
+  const url = job.url || (job.video_id ? `https://www.youtube.com/watch?v=${job.video_id}` : "");
+  if (!url) {
+    toast("אין קישור לניסיון חוזר", "err");
+    return;
+  }
+  job.message = "שולח ניסיון חוזר לסוכן…";
+  renderQueue();
+
+  let res;
+  try {
+    res = await api("/audio/jobs", {
+      method: "POST",
+      body: JSON.stringify({
+        url,
+        format: job.format || "mp3",
+        quality: job.quality || "192",
+        mode: job.kind === "video" ? "video" : "audio",
+        height: job.kind === "video" && job.height ? String(job.height) : "720",
+      }),
+    });
+  } catch {
+    res = { error: "לא ניתן להגיע לשרת. בדוק את החיבור ונסה שוב." };
+  }
+
+  if (res.error || !res.ok) {
+    toast(res.error || "לא הצלחתי לשלוח ניסיון חוזר", "err", 8000);
+    return;
+  }
+
+  const next = normalizeJob({
+    ...res.job,
+    url,
+    title: job.title,
+    uploader: job.uploader,
+    duration: job.duration,
+    kind: job.kind,
+    height: job.height,
+  });
+  stopPolling(id);
+  state.jobs.delete(id);
+  addJob(next);
+  toast("ניסיון חוזר נשלח לסוכן ה-GitHub — זה לוקח דקה או שתיים");
+  schedulePoll(next.id, 1200);
 }
 
 /* --------------------------------------------------------- ספרייה */
@@ -620,22 +751,28 @@ async function loadLibrary() {
     return;
   }
 
-  box.innerHTML = items.map((it) => `
+  box.innerHTML = items.map((it) => {
+    const video = it.kind === "video" || String(it.format || "").toLowerCase() === "mp4";
+    const qualityText = video
+      ? `MP4${it.height ? " · " + it.height + "p" : ""}`
+      : `${escapeHtml(String(it.format || "").toUpperCase())}${it.quality ? " · " + escapeHtml(it.quality) + " kbps" : ""}`;
+    return `
     <div class="lib-card">
       <p class="lib-name" title="${escapeHtml(it.title)}">${escapeHtml(it.title)}</p>
       <p class="lib-meta">
-        <span>${escapeHtml(String(it.format || "").toUpperCase())}${it.quality ? " · " + escapeHtml(it.quality) + " kbps" : ""}</span>
+        <span>${qualityText}</span>
         <span>·</span>
         <span>${humanSize(it.size)}</span>
         <span>·</span>
         <span>${it.modified ? new Date(it.modified * 1000).toLocaleDateString("he-IL") : ""}</span>
       </p>
       <div class="lib-actions">
-        <button class="ghost-btn small" data-play="${escapeHtml(it.stream || "")}">נגן</button>
+        <button class="ghost-btn small" data-play="${escapeHtml(it.stream || "")}" data-kind="${video ? "video" : "audio"}">${video ? "צפה" : "נגן"}</button>
         <a class="ghost-btn small" style="text-decoration:none" href="${WORKER}${escapeHtml(it.url || "")}">⬇ הורד</a>
       </div>
       <div class="lib-player" hidden></div>
-    </div>`).join("");
+    </div>`;
+  }).join("");
 
   $$("[data-play]", box).forEach((btn) => {
     btn.addEventListener("click", () => {
@@ -647,7 +784,10 @@ async function loadLibrary() {
         return;
       }
       $$(".lib-player", box).forEach((p) => { p.hidden = true; p.innerHTML = ""; });
-      holder.innerHTML = `<audio controls autoplay src="${WORKER}${btn.dataset.play}"></audio>`;
+      const src = WORKER + btn.dataset.play;
+      holder.innerHTML = btn.dataset.kind === "video"
+        ? `<video controls autoplay playsinline src="${src}"></video>`
+        : `<audio controls autoplay src="${src}"></audio>`;
       holder.hidden = false;
     });
   });

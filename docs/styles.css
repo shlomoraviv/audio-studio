@@ -478,6 +478,11 @@ html[data-theme="light"] .ic-moon { display: block; }
 
 /* ---------- נגן ---------- */
 audio { width: 100%; margin-top: 11px; height: 36px; }
+video { width: 100%; margin-top: 11px; border-radius: 12px; background: #000; max-height: 70vh; }
+.job-video { max-height: 420px; }
+.lib-player video { margin-top: 0; border-radius: 10px; }
+.badge.video { background: rgba(34, 211, 238, .16); color: var(--brand-2); }
+.mode-hint { margin: -10px 0 16px; }
 
 ::-webkit-scrollbar { width: 10px; height: 10px; }
 ::-webkit-scrollbar-track { background: transparent; }

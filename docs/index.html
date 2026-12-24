@@ -3,8 +3,8 @@
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
-<title>אולפן השמע · הורדת שמע מיוטיוב</title>
-<meta name="description" content="אולפן השמע — אתר חי להורדת שמע מיוטיוב באיכות גבוהה, עם סוכן הורדה בענן של GitHub. בלי התקנות ובלי שרת על המחשב.">
+<title>אולפן השמע · הורדת שמע ווידאו מיוטיוב</title>
+<meta name="description" content="אולפן השמע — אתר חי להורדת שמע או וידאו מיוטיוב באיכות גבוהה, עם סוכן הורדה בענן של GitHub. בלי התקנות ובלי שרת על המחשב.">
 <link rel="stylesheet" href="styles.css">
 <link rel="icon" href="data:image/svg+xml,<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 100 100'><text y='.9em' font-size='90'>🎵</text></svg>">
 </head>
@@ -21,7 +21,7 @@
     </div>
     <div class="brand-text">
       <h1>אולפן השמע</h1>
-      <p>הורדת שמע מיוטיוב · חי בענן</p>
+      <p>הורדת שמע ווידאו מיוטיוב · חי בענן</p>
     </div>
   </div>
   <nav class="topnav">
@@ -46,8 +46,11 @@
     <div id="banner" class="banner hidden"></div>
 
     <div class="hero">
-      <h2>הורד כל שיר מיוטיוב<span class="dot">.</span></h2>
-      <p>הדבק קישור, בחר פורמט ואיכות — ההורדה מתבצעת בענן של GitHub והקובץ נשמר ישר במחשב שלך.</p>
+      <h2>הורד כל שיר או סרטון מיוטיוב<span class="dot">.</span></h2>
+      <p>
+        הדבק קישור, בחר אם אתה רוצה שמע או וידאו — ההורדה מתבצעת בענן של GitHub,
+        ואז אפשר לצפות בקובץ ישר בדף או להוריד אותו למחשב.
+      </p>
 
       <form id="urlForm" class="urlbar" autocomplete="off">
         <div class="urlbar-field">
@@ -167,12 +170,20 @@
 
       <div class="divider"><span>העדפות ברירת מחדל</span></div>
       <div class="field">
-        <label for="setDefaultFormat">פורמט ברירת מחדל</label>
+        <label for="setDefaultMode">מה מורידים</label>
+        <select id="setDefaultMode"></select>
+      </div>
+      <div class="field">
+        <label for="setDefaultFormat">פורמט שמע</label>
         <select id="setDefaultFormat"></select>
       </div>
       <div class="field">
-        <label for="setDefaultQuality">איכות ברירת מחדל</label>
+        <label for="setDefaultQuality">איכות שמע</label>
         <select id="setDefaultQuality"></select>
+      </div>
+      <div class="field">
+        <label for="setDefaultVideoHeight">איכות וידאו</label>
+        <select id="setDefaultVideoHeight"></select>
       </div>
       <p class="hint">
         ההמרה לפורמטים mp3 / m4a / opus / wav / flac נעשית על ידי ffmpeg במכונה של GitHub.
