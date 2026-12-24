@@ -254,6 +254,13 @@ function renderSegments() {
   const isVideo = state.mode === "video";
   $$("[data-group=audio]").forEach((el) => { el.hidden = isVideo; });
   $$("[data-group=video]").forEach((el) => { el.hidden = !isVideo; });
+
+  const hintEl = $("#modeHint");
+  if (hintEl) {
+    hintEl.textContent = isVideo
+      ? "הסרטון יורד כקובץ MP4 עם קול, באיכות שתבחר. אחרי שהוא מוכן אפשר לצפות בו ישר בדף או להוריד למחשב."
+      : "השמע יורד בפורמט ובאיכות שתבחר. אחרי שהוא מוכן אפשר להאזין לו ישר בדף או להוריד למחשב.";
+  }
 }
 
 function renderBanner() {
@@ -379,12 +386,6 @@ function renderPreview() {
     </div>`;
 
   renderSegments();
-  const hintEl = $("#modeHint");
-  if (hintEl) {
-    hintEl.textContent = state.mode === "video"
-      ? "הסרטון יורד כקובץ MP4 עם קול, באיכות שתבחר. אחרי שהוא מוכן אפשר לצפות בו ישר בדף או להוריד למחשב."
-      : "השמע יורד בפורמט ובאיכות שתבחר. אחרי שהוא מוכן אפשר להאזין לו ישר בדף או להוריד למחשב.";
-  }
   $("#downloadBtn").addEventListener("click", startDownload);
 }
 
