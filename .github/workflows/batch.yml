@@ -79,8 +79,10 @@ jobs:
           if [ ! -d rel ] || [ -z "$(ls -A rel 2>/dev/null)" ]; then
             echo "אין קבצים לפרסם"; exit 0
           fi
+          python3 -c "import os,shutil; shutil.make_archive('pack-'+os.environ['TAG'], 'zip', 'rel')"
+          ls -lh "pack-$TAG.zip"
           gh release delete "pack-$TAG" --yes --cleanup-tag >/dev/null 2>&1 || true
-          gh release create "pack-$TAG" rel/* \
+          gh release create "pack-$TAG" "pack-$TAG.zip" \
             --title "חבילת שירים — $TAG" \
             --notes "הורדה קבוצתית מאתר אולפן השמע"
-          gh release view "pack-$TAG" --json assets -q '.assets | length'
+          gh release view "pack-$TAG" --json assets -q '.assets[].name'
