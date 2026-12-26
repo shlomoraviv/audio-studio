@@ -670,3 +670,33 @@ video { width: 100%; margin-top: 11px; border-radius: 12px; background: #000; ma
   }
   .aurora span { animation: none; }
 }
+
+/* ==========================================================================
+   הורדה מרובה — כמה קישורים בבת אחת
+   ========================================================================== */
+.chip[aria-expanded="true"] { color: var(--text); border-color: var(--brand-1); }
+.batch-panel {
+  max-width: 780px; margin: 16px auto 0; padding: 18px;
+  background: var(--panel); border: 1px solid var(--border); border-radius: var(--radius);
+  backdrop-filter: blur(14px); text-align: start; box-shadow: var(--shadow);
+}
+.batch-panel[hidden] { display: none; }
+.batch-label { display: block; margin-bottom: 9px; font-size: .84rem; font-weight: 700; color: var(--text-dim); }
+.batch-panel textarea {
+  width: 100%; min-height: 108px; resize: vertical;
+  border: 1px solid var(--border); border-radius: var(--radius-sm);
+  background: var(--bg-soft); color: var(--text);
+  font-family: ui-monospace, "SFMono-Regular", Consolas, monospace; font-size: .86rem; line-height: 1.7;
+  padding: 11px 13px; text-align: left; direction: ltr;
+  transition: border-color .22s var(--ease), box-shadow .22s var(--ease);
+}
+.batch-panel textarea::placeholder { color: var(--text-faint); }
+.batch-panel textarea:focus { outline: none; border-color: var(--brand-1); box-shadow: var(--glow); }
+.batch-actions { display: flex; align-items: center; gap: 12px; flex-wrap: wrap; margin-top: 12px; }
+.batch-actions .hint { margin: 0; flex: 1 1 220px; }
+.batch-panel .url-error { margin: 10px 0 0; max-width: none; }
+@media (max-width: 700px) {
+  .batch-panel { padding: 14px; }
+  .batch-panel textarea { font-size: 16px; }
+  .batch-actions .primary-btn { width: 100%; justify-content: center; }
+}

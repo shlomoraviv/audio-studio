@@ -92,8 +92,20 @@
 
       <div class="chips">
         <button class="chip" data-sample="https://www.youtube.com/watch?v=jNQXAC9IVRw" type="button">נסה דוגמה קצרה</button>
+        <button class="chip" id="batchToggle" type="button" aria-expanded="false" aria-controls="batchPanel">⚡ הורדה מרובה — כמה קישורים בבת אחת</button>
         <button class="chip" id="clearFinished" type="button">נקה משימות שהסתיימו</button>
         <button class="chip" id="howBtn" type="button">איך זה עובד?</button>
+      </div>
+
+      <div class="batch-panel" id="batchPanel" hidden>
+        <label class="batch-label" for="batchInput">הדבק כמה קישורים ליוטיוב — קישור אחד בכל שורה (אפשר גם מופרדים ברווח)</label>
+        <textarea id="batchInput" rows="4" spellcheck="false" autocomplete="off" dir="ltr"
+          placeholder="https://www.youtube.com/watch?v=...&#10;https://youtu.be/..."></textarea>
+        <div class="batch-actions">
+          <button class="primary-btn" id="batchStart" type="button">הורד את כולם</button>
+          <span class="hint" id="batchHint">כל קישור נשלח לסוכן בענן במקביל (עד 8 הורדות רצות יחד). אפשר להמשיך לגלוש — התור מתעדכן לבד.</span>
+        </div>
+        <p class="url-error" id="batchError" role="alert" hidden></p>
       </div>
     </div>
 
@@ -104,6 +116,7 @@
     <div class="section-head">
       <h3>תור ההורדות</h3>
       <span class="counter" id="queueCounter">0</span>
+      <button class="ghost-btn small" id="downloadAllReady" type="button" title="מוריד למחשב את כל הקבצים שמוכנים בתור">⬇ הורד את כל המוכנים</button>
     </div>
     <div id="queue" class="queue">
       <div class="empty">
@@ -162,6 +175,8 @@
         <li>הבקשה נשלחת למכונה של GitHub Actions — רשת נקייה שאינה מסוננת.</li>
         <li>שם יורד השמע מיוטיוב, עובר אימות (יש ערוץ שמע? האורך הגיוני?) ומומר לפורמט שבחרת עם ffmpeg.</li>
         <li>הקובץ מתפרסם כתוצאת ריצה, והאתר מגיש אותו אליך ומוריד אותו למחשב.</li>
+        <li>רוצים כמה שירים יחד? לחצו על "הורדה מרובה", הדביקו קישור בכל שורה — כל קישור יורד במקביל (עד 8 הורדות יחד).</li>
+        <li>אפשר להוריד את כל הקבצים המוכנים בבת אחת בלחיצה על "הורד את כל המוכנים" בראש התור.</li>
         <li>כל הריצות נשמרות באותו מאגר — אפשר לראות אותן גם בספרייה ובאבחון.</li>
       </ul>
 

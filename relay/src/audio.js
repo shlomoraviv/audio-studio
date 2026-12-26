@@ -60,6 +60,9 @@ const MIME_BY_EXT = {
 };
 const TAG_RE = /^[A-Za-z0-9_-]{6,48}$/;
 const ACTIVE_STATUSES = ['queued', 'requested', 'waiting', 'pending', 'in_progress'];
+// כמה הורדות מותר שירוצו במקביל בסוכן ה-GitHub. כל אחת היא ריצה נפרדת,
+// כך שכמה קישורים שנשלחים יחד יורדים במקביל — ולא אחד אחרי השני.
+const MAX_PARALLEL_JOBS = 8;
 
 /* --------------------------------------------------- מטמון קצר בזיכרון */
 
@@ -68,6 +71,7 @@ const ACTIVE_STATUSES = ['queued', 'requested', 'waiting', 'pending', 'in_progre
 // שהיא מגיעה לקובץ עצמו — כשל שנייה לחתיכה. הכתובת החתומה של GitHub תקפה
 // כשעה, ולכן זוכרים אותה (ואת ה-Release) ושולפים אותם מיד.
 const memo = new Map();
+const MISS = { miss: true };
 
 function memoGet(key) {
   const hit = memo.get(key);
@@ -172,9 +176,11 @@ async function releaseOf(env, tag) {
 async function releaseCached(env, tag) {
   const key = `rel:${tag}`;
   const hit = memoGet(key);
-  if (hit) return hit;
+  if (hit) return hit === MISS ? null : hit;
   const rel = await releaseOf(env, tag);
-  if (rel) memoSet(key, rel, 10 * 60 * 1000);
+  // גם "אין עדיין Release" נשמר לכמה שניות — ככה כל סבב בדיקה לא עושה
+  // קריאת API מיותרת ל-GitHub בזמן שהסוכן עוד עובד.
+  memoSet(key, rel || MISS, rel ? 10 * 60 * 1000 : 2500);
   return rel;
 }
 
@@ -215,6 +221,60 @@ function findRun(runs, tag) {
   return runs.find((run) => run.display_title === wanted || run.name === wanted) || null;
 }
 
+/** רשימת הריצות — עם מטמון קצר מאוד (בדיקות מצב מגיעות כל 2.5 שניות). */
+async function runsCached(env) {
+  const key = 'runs';
+  const hit = memoGet(key);
+  if (hit) return hit;
+  const runs = await runsOf(env);
+  memoSet(key, runs, 1500);
+  return runs;
+}
+
+/**
+ * באיזה שלב הסוכן נמצא כרגע? קורא את שלבי העבודה של הריצה וממפה אותם
+ * לאחוז והתקדמות — כדי שהמשתמש יראה מה קורה ולא מסך קפוא.
+ */
+async function runPhase(env, runId) {
+  const key = `phase:${runId}`;
+  const hit = memoGet(key);
+  if (hit) return hit === MISS ? null : hit;
+
+  const res = await github(env, `/repos/${REPO}/actions/runs/${runId}/jobs?per_page=1`);
+  if (!res.ok) {
+    memoSet(key, MISS, 1500);
+    return null;
+  }
+  const data = await res.json().catch(() => null);
+  const steps = data?.jobs?.[0]?.steps ?? [];
+  let current = '';
+  for (const step of steps) {
+    if (step.status === 'in_progress' || step.status === 'queued') {
+      current = String(step.name || '');
+      break;
+    }
+  }
+  if (!current) {
+    memoSet(key, MISS, 1000);
+    return null;
+  }
+
+  let phase;
+  if (current.includes('פרסום')) {
+    phase = { percent: 95, phase: 'publishing', message: 'מפרסם את הקובץ — עוד רגע…' };
+  } else if (current.includes('העלאת')) {
+    phase = { percent: 88, phase: 'downloading', message: 'הסוכן מעלה את הקובץ…' };
+  } else if (current.includes('הורדת המדיה')) {
+    phase = { percent: 62, phase: 'downloading', message: 'הסוכן מוריד את הקובץ מיוטיוב…' };
+  } else if (current.includes('PO Token') || current.includes('WARP')) {
+    phase = { percent: 34, phase: 'downloading', message: 'הסוכן מתחבר ליוטיוב (PO Token ו-WARP)…' };
+  } else {
+    phase = { percent: 18, phase: 'queued', message: 'הסוכן מתכונן — מכין את הכלים שלו…' };
+  }
+  memoSet(key, phase, 2000);
+  return phase;
+}
+
 /* -------------------------------------------------------- מצב משימה */
 
 async function stateOf(env, tag) {
@@ -223,7 +283,7 @@ async function stateOf(env, tag) {
   }
 
   // קודם כל בודקים אם התוצאה כבר פורסמה (Release) — זה המצב הסופי.
-  const rel = await releaseOf(env, tag);
+  const rel = await releaseCached(env, tag);
   if (rel) {
     if (rel.body.ok === false) {
       return {
@@ -265,7 +325,7 @@ async function stateOf(env, tag) {
   }
 
   // אין Release עדיין — בודקים את הריצה ב-GitHub.
-  const runs = await runsOf(env);
+  const runs = await runsCached(env);
   const run = findRun(runs, tag);
   if (!run) {
     return {
@@ -289,14 +349,15 @@ async function stateOf(env, tag) {
     };
   }
   if (run.status === 'in_progress') {
+    const prog = await runPhase(env, run.id);
     return {
       ok: true,
       state: 'running',
       tag,
       run_id: run.id,
-      percent: 0,
-      phase: 'downloading',
-      message: 'הסוכן מוריד את השמע ברשת נקייה…',
+      percent: prog?.percent ?? 0,
+      phase: prog?.phase ?? 'downloading',
+      message: prog?.message ?? 'הסוכן מוריד את השמע ברשת נקייה…',
     };
   }
 
@@ -392,11 +453,19 @@ async function createJob(env, request, url) {
     return json({ ok: false, error: 'הסוכן בענן לא מוגדר כרגע — חסר טוקן GitHub בשרת.' }, 503);
   }
 
-  // לא להציף את התור: עד ארבע הורדות במקביל.
+  // לא להציף את התור: עד MAX_PARALLEL_JOBS הורדות במקביל.
   const runs = await runsOf(env);
   const busy = runs.filter((run) => ACTIVE_STATUSES.includes(run.status)).length;
-  if (busy >= 4) {
-    return json({ ok: false, error: 'יש כרגע כמה הורדות בתור — נסה שוב בעוד דקה.' }, 429);
+  if (busy >= MAX_PARALLEL_JOBS) {
+    return json(
+      {
+        ok: false,
+        error: 'יש כרגע 8 הורדות שרצות במקביל — נסה שוב בעוד דקה.',
+        busy,
+        limit: MAX_PARALLEL_JOBS,
+      },
+      429,
+    );
   }
 
   const tag = `${id}-${Math.random().toString(36).slice(2, 8)}`;

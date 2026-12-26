@@ -70,6 +70,7 @@ jobs:
 
       # ffmpeg מותקן מראש על המכונות של GitHub, ולכן מתקינים אותו רק
       # אם באמת חסר — התקנה מיותרת מוסיפה דקות שלמות להמתנה.
+      # את yt-dlp מתקינים עם uv (מהיר בהרבה מ-pip) אם הוא זמין על המכונה.
       - name: הכנת yt-dlp ו-ffmpeg
         run: |
           set -euo pipefail
@@ -78,7 +79,16 @@ jobs:
             sudo apt-get update -qq
             sudo apt-get install -y -qq ffmpeg
           fi
-          python -m pip install --quiet --upgrade pip yt-dlp bgutil-ytdlp-pot-provider
+          if command -v uv >/dev/null 2>&1; then
+            echo "מתקין עם uv (מהיר)"
+            uv venv --quiet .venv
+            uv pip install --quiet --python .venv/bin/python yt-dlp bgutil-ytdlp-pot-provider
+            export PATH="$PWD/.venv/bin:$PATH"
+            echo "$PWD/.venv/bin" >> "$GITHUB_PATH"
+          else
+            python3 -m pip install --quiet --disable-pip-version-check --progress-bar off \
+              yt-dlp bgutil-ytdlp-pot-provider
+          fi
           echo "yt-dlp:  $(yt-dlp --version)"
           echo "ffmpeg:  $(ffmpeg -version | head -1)"
 

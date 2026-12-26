@@ -701,6 +701,169 @@ function showErrorBanner(message) {
   banner.classList.remove("hidden");
 }
 
+/* ------------------------------------------------------- הורדה מרובה */
+
+/** מפרק טקסט שהודבק לכמה קישורי יוטיוב — שורה או רווח אחד לכל קישור. */
+function parseBatchLinks(text) {
+  const tokens = String(text || "").split(/[\s,;]+/).map((t) => t.trim()).filter(Boolean);
+  const entries = [];
+  const dropped = [];
+  const seen = new Set();
+  tokens.forEach((token) => {
+    const id = extractVideoId(token);
+    if (!id) { dropped.push(token); return; }
+    if (seen.has(id)) return;
+    seen.add(id);
+    entries.push({ id, link: token });
+  });
+  return { entries, dropped };
+}
+
+function setBatchError(message) {
+  const el = $("#batchError");
+  if (!el) return;
+  el.hidden = !message;
+  el.textContent = message || "";
+}
+
+/**
+ * שולח כמה קישורים בבת אחת: כל קישור הוא ריצה נפרדת של הסוכן בענן,
+ * וכולן רצות במקביל. אם התור מלא (השרת מחזיר 429) — ממתינים ל־
+ * מקום פנוי ומנסים שוב, במקום להכשיל את שאר ההורדות.
+ */
+async function startBatch() {
+  const input = $("#batchInput");
+  const btn = $("#batchStart");
+  if (!input || !btn) return;
+
+  const { entries, dropped } = parseBatchLinks(input.value);
+  if (!entries.length) {
+    setBatchError(dropped.length
+      ? "לא זיהיתי קישור יוטיוב תקין. הדבק קישורים מלאים, קישור בכל שורה."
+      : "הדבק לפחות קישור אחד ליוטיוב");
+    return;
+  }
+  setBatchError(dropped.length ? `דולגו ${dropped.length} פריטים שלא נראו כמו קישור יוטיוב.` : "");
+
+  const total = entries.length;
+  const idle = "הורד את כולם";
+  let sent = 0;
+  let failed = 0;
+  const paint = () => setBusy(btn, true, `<span class="spinner"></span> שולח ${sent} מתוך ${total}…`, idle);
+  paint();
+
+  const launch = async (entry) => {
+    let title = "";
+    let uploader = "";
+    let duration = 0;
+    try {
+      const info = await api("/audio/info?v=" + encodeURIComponent(entry.link));
+      if (info && info.ok && info.info) {
+        title = info.info.title || "";
+        uploader = info.info.uploader || "";
+        duration = Number(info.info.duration) || 0;
+      }
+    } catch { /* שולחים גם בלי תצוגה מקדימה */ }
+
+    let res = null;
+    for (let attempt = 0; attempt < 90; attempt++) {
+      try {
+        res = await api("/audio/jobs", {
+          method: "POST",
+          body: JSON.stringify({
+            url: entry.link,
+            format: state.formats,
+            quality: state.quality,
+            mode: state.mode,
+            height: state.videoHeight,
+          }),
+        });
+      } catch {
+        res = { error: "לא ניתן להגיע לשרת. בדוק את החיבור." };
+      }
+      if (res && res.ok && res.job) break;
+      // התור מלא — ממתינים שריצה תסתיים ואז שולחים שוב
+      if (res && res.busy !== undefined) {
+        await sleep(4000);
+        res = null;
+        continue;
+      }
+      break;
+    }
+
+    if (!res || !res.ok || !res.job) {
+      failed += 1;
+      toast((res && res.error) || "לא הצלחתי לשלוח הורדה", "err", 7000);
+      return;
+    }
+
+    const job = normalizeJob({
+      ...res.job,
+      url: res.job.url || `https://www.youtube.com/watch?v=${entry.id}`,
+      title: title || res.job.title || "",
+      uploader,
+      duration,
+      video_id: res.job.video_id || entry.id,
+      kind: res.job.kind || state.mode,
+      height: res.job.height || (state.mode === "video" ? Number(state.videoHeight) : 0),
+    });
+    addJob(job);
+    schedulePoll(job.id, 1200);
+    sent += 1;
+    paint();
+  };
+
+  let cursor = 0;
+  const next = () => (cursor < entries.length ? entries[cursor++] : null);
+  const runner = async () => {
+    for (let entry = next(); entry; entry = next()) await launch(entry);
+  };
+  await Promise.all(Array.from({ length: Math.min(3, total) }, runner));
+
+  setBusy(btn, false, "", idle);
+  if (sent) toast(`נשלחו ${sent} הורדות במקביל — כולן רצות עכשיו בענן`, "ok", 6000);
+  if (failed) toast(`${failed} קישורים לא נשלחו`, "err", 6000);
+  if (!failed) input.value = "";
+
+  const queue = $("#queue");
+  if (queue && queue.scrollIntoView) queue.scrollIntoView({ behavior: "smooth", block: "start" });
+}
+
+/** מוריד למחשב את כל הקבצים שבתור שמצבּם "הושלם". */
+async function downloadAllReady() {
+  const btn = $("#downloadAllReady");
+  const idle = "⬇ הורד את כל המוכנים";
+  const ready = Array.from(state.jobs.values()).filter((j) => j.state === "done");
+  if (!ready.length) {
+    toast("אין עדיין קבצים מוכנים — חכה שההורדות יסתיימו", "warn");
+    return;
+  }
+  if (btn) setBusy(btn, true, `<span class="spinner"></span> מוריד ${ready.length} קבצים…`, idle);
+  let ok = 0;
+  for (const job of ready) {
+    try {
+      const name = saveFileName(job);
+      if (job.blobUrl) {
+        const a = document.createElement("a");
+        a.href = job.blobUrl;
+        a.download = name;
+        document.body.appendChild(a);
+        a.click();
+        a.remove();
+      } else {
+        const blob = await fetchMediaBlob(`${WORKER}/audio/file?id=${encodeURIComponent(job.id)}`);
+        triggerSave(blob, name);
+      }
+      ok += 1;
+      await sleep(500);
+    } catch {
+      toast(`לא הצלחתי להוריד: ${job.title || job.filename || "קובץ"}`, "err", 6000);
+    }
+  }
+  if (btn) setBusy(btn, false, "", idle);
+  toast(`ירדו ${ok} מתוך ${ready.length} קבצים למחשב`, ok ? "ok" : "err", 6000);
+}
+
 /* ------------------------------------------------------- שמירה וטעינה */
 
 function saveJobs() {
@@ -799,8 +962,10 @@ function schedulePoll(jobId, delay = 2500) {
 
     const cur = state.jobs.get(jobId);
     if (cur && !["done", "error", "cancelled"].includes(cur.state)) {
-      // האתר בודק כל 2.5 שניות — הריצה מתחילה תוך שניות והתשובה קלה
-      schedulePoll(jobId, 2500);
+      // כשרצות הרבה הורדות במקביל בודקים קצת פחות תכופות — פחות עומס על GitHub
+      const active = Array.from(state.jobs.values())
+        .filter((j) => j.state === "queued" || j.state === "running").length;
+      schedulePoll(jobId, active > 4 ? 2500 + active * 350 : 2500);
     }
   }, delay);
   state.timers.set(jobId, timer);
@@ -1477,6 +1642,22 @@ function init() {
       analyze(el.dataset.sample);
     });
   });
+
+  const batchToggle = $("#batchToggle");
+  if (batchToggle) {
+    batchToggle.addEventListener("click", () => {
+      const panel = $("#batchPanel");
+      if (!panel) return;
+      const open = panel.hidden;
+      panel.hidden = !open;
+      batchToggle.setAttribute("aria-expanded", open ? "true" : "false");
+      if (open) { const ta = $("#batchInput"); if (ta) ta.focus(); }
+    });
+  }
+  const batchStart = $("#batchStart");
+  if (batchStart) batchStart.addEventListener("click", startBatch);
+  const downloadAllBtn = $("#downloadAllReady");
+  if (downloadAllBtn) downloadAllBtn.addEventListener("click", downloadAllReady);
 
   $("#clearFinished").addEventListener("click", () => {
     let removed = 0;
