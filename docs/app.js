@@ -63,28 +63,37 @@ function progressStats(got, total, startedAt) {
   return { speed, eta };
 }
 
-// חלק מזמן הריצה של הסוכן בענן לפי האחוז שמדווח (שלבי העבודה שלו).
+// לכל שלב של הסוכן בענן (לפי האחוז שמדווח): כמה שניות נשארות מתחילת השלב.
 // משמש להערכת "זמן משוער שנותר" למשימות שעוד רצות בתור.
-const PHASE_TIME = [[0, 0], [18, 0.12], [34, 0.45], [62, 0.80], [88, 0.90], [95, 0.94], [100, 1]];
+const PHASE_ETA = [
+  { at: 18, seconds: 40 }, // הכנה: yt-dlp, ffmpeg
+  { at: 34, seconds: 34 }, // PO Token + WARP
+  { at: 62, seconds: 16 }, // הורדת המדיה מיוטיוב (+ תוספת לפי אורך)
+  { at: 88, seconds: 8 },  // העלאה
+  { at: 95, seconds: 5 },  // פרסום
+];
 
 function agentEta(job) {
   const created = Number(job.created_at) || 0;
   if (!created) return null;
   const elapsed = Math.max(0, Date.now() / 1000 - created);
   if (job.state !== "running") return { elapsed, remaining: 0, speed: 0 };
-  const pct = Math.max(0, Math.min(100, Number(job.percent) || 0));
-  let frac = 0;
-  if (pct > 0) {
-    for (let i = 1; i < PHASE_TIME.length; i++) {
-      const p0 = PHASE_TIME[i - 1][0], f0 = PHASE_TIME[i - 1][1];
-      const p1 = PHASE_TIME[i][0], f1 = PHASE_TIME[i][1];
-      if (pct <= p1) { frac = f0 + (f1 - f0) * ((pct - p0) / (p1 - p0)); break; }
-    }
+  const pct = Math.round(Number(job.percent) || 0);
+  if (pct <= 0) return { elapsed, remaining: 0, speed: 0 };
+  let phase = PHASE_ETA[0];
+  for (const candidate of PHASE_ETA) {
+    if (pct >= candidate.at) phase = candidate;
   }
-  if (frac >= 1) frac = 0.99;
-  const remaining = frac > 0 ? elapsed * (1 - frac) / frac : 0;
+  // בשלב ההורדה — תוספת זמן לפי אורך המדיה (וידאו ארוך יורד זמן רב יותר)
+  let total = phase.seconds;
+  if (phase.at === 62) {
+    const minutes = (Number(job.duration) || 0) / 60;
+    total += Math.min(150, minutes * (isVideoJob(job) ? 2.5 : 0.6));
+  }
+  const inPhase = Math.max(0, Date.now() / 1000 - (Number(job._phaseAt) ? job._phaseAt / 1000 : created));
+  const remaining = Math.max(1.5, total - inPhase);
   // קצב ההתקדמות הממוצע מתחילת המשימה, באחוזים לשנייה
-  const speed = frac >= 0.1 && elapsed > 1 ? pct / elapsed : 0;
+  const speed = elapsed > 2 ? pct / elapsed : 0;
   return { elapsed, remaining, speed };
 }
 
@@ -950,9 +959,12 @@ function updateJob(jobId, st) {
 
   const prev = job.state;
   if (st.state) {
+    const prevPct = Math.round(Number(job.percent) || 0);
+    const nextPct = Math.round(Number(st.percent) || 0);
+    if (nextPct !== prevPct) job._phaseAt = Date.now();
     job.state = st.state;
     job.phase = st.phase || job.phase;
-    job.percent = Number(st.percent) || 0;
+    job.percent = nextPct;
     if (st.message) job.message = st.message;
     if (st.title) job.title = st.title;
     if (st.uploader) job.uploader = st.uploader;
