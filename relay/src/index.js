@@ -1,5 +1,5 @@
 /**
- * אולפן השמע — Worker ממסר להורדות בענן.
+ * מרכז המדיה — Worker ממסר להורדות בענן.
  *
  * האתר הסטטי (GitHub Pages) לא יכול להריץ שרת, ולכן הוא מדבר רק עם
  * ה-Worker הזה (דומיין שמותר גם מאחורי סינון). ה-Worker:
@@ -32,7 +32,7 @@ export default {
     if (url.pathname === '/' || url.pathname === '/health') {
       return Response.json({
         ok: true,
-        what: 'אולפן השמע — ממסר הורדות בענן',
+        what: 'מרכז המדיה — ממסר הורדות בענן',
         routes: [
           '/audio/config',
           '/audio/info?v=ID',
