@@ -96,32 +96,45 @@ jobs:
             echo "ℹ️  לא הוגדר סוד YT_COOKIES — מסתמכים על WARP ו-PO Token"
           fi
 
-      # שרת PO Token: מייצר את ההוכחה שיוטיוב דורשת מתוך הדף עצמו, ובלעדיו
-      # יוטיוב לא מוסרת את זרמי המדיה למכונות של GitHub.
-      - name: הפעלת שרת PO Token
+      # שרת PO Token + WARP במקביל — כל אחת מהן לוקחת כ-20-70 שניות לבד,
+      # וכשהיא רצה במקביל הן מסתיימות יחד:
+      #   * PO Token: קונטיינר מוכן של bgutil (חוסך את הבנייה של 70 השניות);
+      #     מייצר את ההוכחה שיוטיוב דורשת מתוך הדף עצמו.
+      #   * WARP: כתובת יציאה של Cloudflare — חלק מכתובות היציאה מתקבלות על
+      #     ידי יוטיוב, והסקריפט יודע להחליף זהות אם כתובת מסרבת.
+      - name: הפעלת שרת PO Token ו-WARP במקביל
         run: |
           set -euo pipefail
-          git clone --quiet --depth 1 https://github.com/Brainicism/bgutil-ytdlp-pot-provider /tmp/bg
-          cd /tmp/bg/server
-          npm i --silent
-          npx tsc
-          nohup node /tmp/bg/server/build/main.js --port 4416 > /tmp/bg.log 2>&1 &
-          sleep 6
-          curl -s -m 10 http://127.0.0.1:4416/ping && echo " <- pot ready"
 
-      # כתובת יציאה של Cloudflare WARP: חלק מכתובות היציאה של WARP מתקבלות
-      # על ידי יוטיוב, והסקריפט יודע להחליף זהות אם כתובת מסרבת.
-      - name: הפעלת WARP
-        run: |
-          curl -fsSL https://pkg.cloudflareclient.com/pubkey.gpg | sudo gpg --yes --dearmor -o /usr/share/keyrings/cloudflare-warp-archive-keyring.gpg || true
-          echo "deb [signed-by=/usr/share/keyrings/cloudflare-warp-archive-keyring.gpg] https://pkg.cloudflareclient.com/ $(lsb_release -cs) main" | sudo tee /etc/apt/sources.list.d/cloudflare-client.list
-          sudo apt-get update -qq
-          sudo apt-get install -y cloudflare-warp
-          warp-cli --accept-tos registration new || true
-          warp-cli --accept-tos mode proxy || true
-          warp-cli --accept-tos proxy port 40000 || true
-          warp-cli --accept-tos connect || true
-          sleep 8
+          (
+            docker pull -q brainicism/bgutil-ytdlp-pot-provider:latest
+            docker run -d --name bgutil -p 4416:4416 brainicism/bgutil-ytdlp-pot-provider:latest
+          ) > /tmp/pot.log 2>&1 &
+          POT_JOB=$!
+
+          (
+            curl -fsSL https://pkg.cloudflareclient.com/pubkey.gpg | sudo gpg --yes --dearmor -o /usr/share/keyrings/cloudflare-warp-archive-keyring.gpg || true
+            echo "deb [signed-by=/usr/share/keyrings/cloudflare-warp-archive-keyring.gpg] https://pkg.cloudflareclient.com/ $(lsb_release -cs) main" | sudo tee /etc/apt/sources.list.d/cloudflare-client.list
+            sudo apt-get update -qq
+            sudo apt-get install -y cloudflare-warp
+            warp-cli --accept-tos registration new || true
+            warp-cli --accept-tos mode proxy || true
+            warp-cli --accept-tos proxy port 40000 || true
+            warp-cli --accept-tos connect || true
+          ) > /tmp/warp.log 2>&1 &
+          WARP_JOB=$!
+
+          wait "$POT_JOB" || { echo "❌ שרת PO Token נכשל"; tail -20 /tmp/pot.log; exit 1; }
+          wait "$WARP_JOB" || { echo "❌ WARP נכשל"; tail -20 /tmp/warp.log; exit 1; }
+
+          for i in $(seq 1 20); do
+            if curl -s -m 5 http://127.0.0.1:4416/ping; then echo " <- pot ready"; break; fi
+            sleep 1
+          done
+          for i in $(seq 1 20); do
+            if curl -s -m 8 -x socks5://127.0.0.1:40000 https://www.cloudflare.com/cdn-cgi/trace | grep -qE "^ip="; then break; fi
+            sleep 1
+          done
           curl -s -m 20 -x socks5://127.0.0.1:40000 https://www.cloudflare.com/cdn-cgi/trace | grep -E "^(ip|warp)=" || true
 
       - name: הורדת המדיה
