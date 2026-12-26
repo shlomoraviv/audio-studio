@@ -79,13 +79,22 @@ jobs:
             sudo apt-get update -qq
             sudo apt-get install -y -qq ffmpeg
           fi
-          if command -v uv >/dev/null 2>&1; then
+          UV="$(command -v uv 2>/dev/null || true)"
+          [ -z "$UV" ] && [ -x "$HOME/.local/bin/uv" ] && UV="$HOME/.local/bin/uv"
+          if [ -z "$UV" ]; then
+            # uv אינו ב-PATH — מתקינים אותו עצמו בשניות (בלי sudo)
+            curl -LsSf https://astral.sh/uv/install.sh -o /tmp/uv-install.sh \
+              && sh /tmp/uv-install.sh >/dev/null 2>&1 || true
+            [ -x "$HOME/.local/bin/uv" ] && UV="$HOME/.local/bin/uv"
+          fi
+          if [ -n "$UV" ]; then
             echo "מתקין עם uv (מהיר)"
-            uv venv --quiet .venv
-            uv pip install --quiet --python .venv/bin/python yt-dlp bgutil-ytdlp-pot-provider
+            "$UV" venv --quiet .venv
+            "$UV" pip install --quiet --python .venv/bin/python yt-dlp bgutil-ytdlp-pot-provider
             export PATH="$PWD/.venv/bin:$PATH"
             echo "$PWD/.venv/bin" >> "$GITHUB_PATH"
           else
+            echo "uv לא זמין — מתקין עם pip"
             python3 -m pip install --quiet --disable-pip-version-check --progress-bar off \
               yt-dlp bgutil-ytdlp-pot-provider
           fi
