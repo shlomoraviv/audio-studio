@@ -55,6 +55,48 @@ function escapeHtml(str) {
 
 const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
 
+/** מהירות (בייט/שנייה) וזמן משוער שנותר — לפי מה שכבר ירד מהקובץ. */
+function progressStats(got, total, startedAt) {
+  const sec = (Date.now() - startedAt) / 1000;
+  const speed = sec > 0.2 && got ? got / sec : 0;
+  const eta = speed > 0 && total && total > got ? (total - got) / speed : 0;
+  return { speed, eta };
+}
+
+// חלק מזמן הריצה של הסוכן בענן לפי האחוז שמדווח (שלבי העבודה שלו).
+// משמש להערכת "זמן משוער שנותר" למשימות שעוד רצות בתור.
+const PHASE_TIME = [[0, 0], [18, 0.12], [34, 0.45], [62, 0.80], [88, 0.90], [95, 0.94], [100, 1]];
+
+function agentEta(job) {
+  const created = Number(job.created_at) || 0;
+  if (!created) return null;
+  const elapsed = Math.max(0, Date.now() / 1000 - created);
+  if (job.state !== "running") return { elapsed, remaining: 0, speed: 0 };
+  const pct = Math.max(0, Math.min(100, Number(job.percent) || 0));
+  let frac = 0;
+  if (pct > 0) {
+    for (let i = 1; i < PHASE_TIME.length; i++) {
+      const p0 = PHASE_TIME[i - 1][0], f0 = PHASE_TIME[i - 1][1];
+      const p1 = PHASE_TIME[i][0], f1 = PHASE_TIME[i][1];
+      if (pct <= p1) { frac = f0 + (f1 - f0) * ((pct - p0) / (p1 - p0)); break; }
+    }
+  }
+  if (frac >= 1) frac = 0.99;
+  const remaining = frac > 0 ? elapsed * (1 - frac) / frac : 0;
+  // קצב ההתקדמות הממוצע מתחילת המשימה, באחוזים לשנייה
+  const speed = frac >= 0.1 && elapsed > 1 ? pct / elapsed : 0;
+  return { elapsed, remaining, speed };
+}
+
+function etaLine(job) {
+  const info = agentEta(job);
+  if (!info) return "";
+  const parts = [`עבר ${humanTime(Math.round(info.elapsed))}`];
+  if (info.remaining > 0.5) parts.push(`נותרו ~${humanTime(Math.round(info.remaining))}`);
+  if (info.speed > 0.05) parts.push(`מהירות ${info.speed.toFixed(1)}%/שנייה`);
+  return parts.join(" · ");
+}
+
 function toast(message, kind = "ok", ms = 4200) {
   const box = $("#toasts");
   if (!box) return;
@@ -1008,6 +1050,8 @@ function patchJobCard(job, card) {
   if (fill) fill.style.width = (pct > 0 ? pct : 38) + "%";
   if (pctText) pctText.textContent = pct > 0 ? pct + "%" : "";
   if (msgText && job.message) msgText.textContent = job.message;
+  const eta = card.querySelector("[data-eta]");
+  if (eta) eta.textContent = etaLine(job);
 }
 
 /* ------------------------------------------- טעינת הקובץ לנגן ולהורדה */
@@ -1017,7 +1061,7 @@ function playerNoteHtml(job) {
     return `<span>⚠️ ${escapeHtml(job._mediaError)}</span><button class="ghost-btn small" data-act="load" type="button">נסה שוב</button>`;
   }
   if (job._mediaPromise) {
-    return `<span class="spinner"></span><span>טוען את הקובץ…</span><b data-pct>${job._mediaPct || 0}%</b>`;
+    return `<span class="spinner"></span><span>טוען את הקובץ…</span><b data-pct>${job._mediaPct || 0}%</b><small data-meta></small>`;
   }
   return `<button class="ghost-btn small" data-act="load" type="button">▶ טען לנגן</button>
           <span>הקובץ נטען בחתיכות קטנות כדי לעקוף את הסינון</span>`;
@@ -1051,13 +1095,21 @@ function ensureJobMedia(job) {
   if (job._mediaPromise) return job._mediaPromise;
   job._mediaError = null;
   job._mediaPct = 0;
+  const startedAt = Date.now();
   job._mediaPromise = fetchMediaBlob(
     `${WORKER}/audio/stream?id=${encodeURIComponent(job.id)}`,
     (got, total) => {
       job._mediaPct = total ? Math.round((got / total) * 100) : 0;
       const root = cardFor(job);
-      const pct = root && root.querySelector("[data-pct]");
+      if (!root) return;
+      const pct = root.querySelector("[data-pct]");
       if (pct) pct.textContent = job._mediaPct + "%";
+      const meta = root.querySelector("[data-meta]");
+      if (meta) {
+        const { speed, eta } = progressStats(got, total, startedAt);
+        meta.textContent = (speed ? `${humanSize(speed)}/שנייה` : "") +
+          (eta ? ` · נותרו ~${humanTime(Math.round(eta))}` : "");
+      }
     },
   ).then((blob) => {
     job._mediaPromise = null;
@@ -1106,11 +1158,12 @@ async function downloadJobMedia(job, btn, root) {
     const pct = total ? Math.round((got / total) * 100) : 0;
     if (track) track.hidden = false;
     if (fill) fill.style.width = pct + "%";
-    const sec = (Date.now() - startedAt) / 1000;
-    const speed = sec > 0.2 && got ? got / sec : 0;
+    const { speed, eta } = progressStats(got, total, startedAt);
     if (status) {
       status.hidden = false;
-      status.textContent = `מוריד… ${pct}%${total ? ` (${humanSize(got)} מתוך ${humanSize(total)})` : ""}${speed ? ` · ${humanSize(speed)}/שנייה` : ""}`;
+      status.textContent = `מוריד… ${pct}%${total ? ` (${humanSize(got)} מתוך ${humanSize(total)})` : ""}` +
+        `${speed ? ` · ${humanSize(speed)}/שנייה` : ""}` +
+        `${eta ? ` · נותרו ~${humanTime(Math.round(eta))}` : ""}`;
     }
     btn.textContent = `מוריד… ${pct}%`;
   };
@@ -1219,6 +1272,8 @@ function jobCard(job) {
         <span data-progress-msg>${escapeHtml(job.message || "")}</span>
         <span data-progress-pct>${active && job.percent ? Math.round(job.percent) + "%" : ""}</span>
       </p>` : ""}
+
+    ${active ? `<p class="job-eta" data-eta>${escapeHtml(etaLine(job))}</p>` : ""}
 
     ${job.error ? `<pre class="job-error">${escapeHtml(job.error)}${job.detail ? "\n" + escapeHtml(job.detail) : ""}</pre>` : ""}
 
@@ -1454,11 +1509,18 @@ function renderLibrary() {
       });
       if (note) note.hidden = true;
       holder.hidden = false;
-      holder.innerHTML = `<p class="player-note"><span class="spinner"></span><span>טוען את הקובץ…</span><b data-pct>0%</b></p>`;
+      holder.innerHTML = `<p class="player-note"><span class="spinner"></span><span>טוען את הקובץ…</span><b data-pct>0%</b><small data-meta></small></p>`;
+      const playStarted = Date.now();
       try {
         const blob = await fetchMediaBlob(WORKER + btn.dataset.play, (got, total) => {
           const pct = holder.querySelector("[data-pct]");
           if (pct) pct.textContent = (total ? Math.round((got / total) * 100) : 0) + "%";
+          const meta = holder.querySelector("[data-meta]");
+          if (meta) {
+            const { speed, eta } = progressStats(got, total, playStarted);
+            meta.textContent = (speed ? `${humanSize(speed)}/שנייה` : "") +
+              (eta ? ` · נותרו ~${humanTime(Math.round(eta))}` : "");
+          }
         });
         const url = URL.createObjectURL(blob);
         holder._blobUrl = url;
@@ -1488,10 +1550,13 @@ function renderLibrary() {
       try {
         const blob = await fetchMediaBlob(WORKER + btn.dataset.dlib, (got, total) => {
           const pct = total ? Math.round((got / total) * 100) : 0;
-          const sec = (Date.now() - startedAt) / 1000;
-          const speed = sec > 0.2 && got ? got / sec : 0;
+          const { speed, eta } = progressStats(got, total, startedAt);
           btn.textContent = "מוריד… " + pct + "%" + (speed ? ` · ${humanSize(speed)}/שנייה` : "");
-          if (note) { note.hidden = false; note.textContent = `מוריד ${humanSize(got)} מתוך ${humanSize(total)}`; }
+          if (note) {
+            note.hidden = false;
+            note.textContent = `מוריד ${humanSize(got)} מתוך ${humanSize(total)}` +
+              (eta ? ` · נותרו ~${humanTime(Math.round(eta))}` : "");
+          }
         });
         triggerSave(blob, btn.dataset.file || "media-center");
         if (note) { note.hidden = false; note.textContent = "✅ הקובץ ירד למחשב"; }
@@ -1685,6 +1750,16 @@ function init() {
       renderLibrary();
     });
   }
+
+  // שעון חי עדכון לזמן המשוער שנותר ולמהירות של המשימות הפעילות בתור
+  setInterval(() => {
+    state.jobs.forEach((job) => {
+      if (job.state !== "running" && job.state !== "queued") return;
+      const card = cardFor(job);
+      const el = card && card.querySelector("[data-eta]");
+      if (el) el.textContent = etaLine(job);
+    });
+  }, 1000);
 
   (async () => {
     await loadConfig();

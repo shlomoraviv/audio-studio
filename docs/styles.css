@@ -352,6 +352,8 @@ html[data-theme="light"] .ic-moon { display: block; }
 .player-note[hidden] { display: none; }
 .player-note .ghost-btn.small { padding: 5px 11px; font-size: .76rem; }
 .player-note b { margin-inline-start: auto; font-variant-numeric: tabular-nums; color: var(--text); }
+.player-note small { font-size: .72rem; color: var(--text-faint); font-variant-numeric: tabular-nums; }
+.job-eta { margin: 5px 0 0; font-size: .75rem; color: var(--text-faint); font-variant-numeric: tabular-nums; }
 .spinner {
   width: 14px; height: 14px; border-radius: 50%; flex: none;
   border: 2px solid var(--border-strong); border-top-color: var(--brand-1);
