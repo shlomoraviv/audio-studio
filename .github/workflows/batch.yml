@@ -84,5 +84,5 @@ jobs:
           gh release delete "pack-$TAG" --yes --cleanup-tag >/dev/null 2>&1 || true
           gh release create "pack-$TAG" "pack-$TAG.zip" \
             --title "חבילת שירים — $TAG" \
-            --notes "הורדה קבוצתית מאתר אולפן השמע"
+            --notes "הורדה קבוצתית מאתר מרכז המדיה"
           gh release view "pack-$TAG" --json assets -q '.assets[].name'
