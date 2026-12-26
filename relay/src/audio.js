@@ -61,6 +61,32 @@ const MIME_BY_EXT = {
 const TAG_RE = /^[A-Za-z0-9_-]{6,48}$/;
 const ACTIVE_STATUSES = ['queued', 'requested', 'waiting', 'pending', 'in_progress'];
 
+/* --------------------------------------------------- מטמון קצר בזיכרון */
+
+// הסינון מחליף תשובת מדיה "רגילה" בקליפ דמה, ולכן הדפדפן מוריד את הקובץ
+// בחתיכות של כ~120KB. בלי מטמון כל חתיכה עשתה שני סבבי GitHub API לפני
+// שהיא מגיעה לקובץ עצמו — כשל שנייה לחתיכה. הכתובת החתומה של GitHub תקפה
+// כשעה, ולכן זוכרים אותה (ואת ה-Release) ושולפים אותם מיד.
+const memo = new Map();
+
+function memoGet(key) {
+  const hit = memo.get(key);
+  if (!hit) return null;
+  if (hit.expires < Date.now()) {
+    memo.delete(key);
+    return null;
+  }
+  return hit.value;
+}
+
+function memoSet(key, value, ttlMs) {
+  if (memo.size > 200) {
+    for (const [k, v] of memo) if (v.expires < Date.now()) memo.delete(k);
+    if (memo.size > 400) memo.clear();
+  }
+  memo.set(key, { value, expires: Date.now() + ttlMs });
+}
+
 /* ------------------------------------------------------------------ עזר */
 
 function json(value, status = 200, extra = {}) {
@@ -140,6 +166,16 @@ async function releaseOf(env, tag) {
   const data = await res.json().catch(() => null);
   if (!data) return null;
   return decorateRelease(data);
+}
+
+/** כמו releaseOf, אבל שומר את התוצאה לזמן קצר — לגיש תוכן בלבד. */
+async function releaseCached(env, tag) {
+  const key = `rel:${tag}`;
+  const hit = memoGet(key);
+  if (hit) return hit;
+  const rel = await releaseOf(env, tag);
+  if (rel) memoSet(key, rel, 10 * 60 * 1000);
+  return rel;
 }
 
 function decorateRelease(data) {
@@ -565,38 +601,60 @@ async function mediaResponse(env, request, url, inline) {
   const tag = String(url.searchParams.get('id') ?? '');
   if (!TAG_RE.test(tag)) return json({ ok: false, error: 'מזהה לא תקין' }, 400);
 
-  const rel = await releaseOf(env, tag);
+  const rel = await releaseCached(env, tag);
   if (!rel) return json({ ok: false, error: 'הקובץ עוד לא מוכן' }, 404);
   const asset = rel.assets.find((a) => MEDIA_RE.test(a.name));
   if (!asset) return json({ ok: false, error: 'אין קובץ בהורדה הזו' }, 404);
 
   const range = request.headers.get('range');
   const method = request.method === 'HEAD' ? 'HEAD' : 'GET';
+  const locKey = `loc:${asset.id}`;
 
-  // GitHub מחזיר Redirect חתום להורדת הנכס. עוקבים אחריו בלי הטוקן.
-  const first = await fetch(`https://api.github.com/repos/${REPO}/releases/assets/${asset.id}`, {
-    method: 'GET',
-    redirect: 'manual',
-    headers: {
-      authorization: `Bearer ${env.GITHUB_TOKEN ?? ''}`,
-      accept: 'application/octet-stream',
-      'user-agent': 'audio-studio-site',
-      ...(range ? { range } : {}),
-    },
-  });
-
+  // GitHub מחזיר Redirect חתום להורדת הנכס. הכתובת תקפה כשעה, ולכן שומרים
+  // אותה ופונים ישר אליה — בקשה אחת במקום שלוש לכל חתיכה.
   let upstream = null;
-  if (first.status >= 300 && first.status < 400) {
-    const location = first.headers.get('location');
-    if (location) {
-      upstream = await fetch(location, {
+  const known = memoGet(locKey);
+  if (known) {
+    try {
+      upstream = await fetch(known, {
         method,
         headers: range ? { range } : {},
         redirect: 'follow',
       });
+    } catch {
+      upstream = null;
+    }
+    if (!upstream || (upstream.status !== 200 && upstream.status !== 206 && upstream.status !== 416)) {
+      memo.delete(locKey);
+      upstream = null;
     }
   }
-  if (!upstream && first.ok) upstream = first;
+
+  if (!upstream) {
+    const first = await fetch(`https://api.github.com/repos/${REPO}/releases/assets/${asset.id}`, {
+      method: 'GET',
+      redirect: 'manual',
+      headers: {
+        authorization: `Bearer ${env.GITHUB_TOKEN ?? ''}`,
+        accept: 'application/octet-stream',
+        'user-agent': 'audio-studio-site',
+        ...(range ? { range } : {}),
+      },
+    });
+
+    if (first.status >= 300 && first.status < 400) {
+      const location = first.headers.get('location');
+      if (location) {
+        memoSet(locKey, location, 10 * 60 * 1000);
+        upstream = await fetch(location, {
+          method,
+          headers: range ? { range } : {},
+          redirect: 'follow',
+        });
+      }
+    }
+    if (!upstream && first.ok) upstream = first;
+  }
 
   if (!upstream || (upstream.status !== 200 && upstream.status !== 206)) {
     return json(

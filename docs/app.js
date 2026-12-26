@@ -74,6 +74,69 @@ async function api(path, options = {}) {
   return data;
 }
 
+/* ------------------------------------- הורדת קובץ בחתיכות (עקיפת הסינון) */
+
+// הסינון (נתפרי/אתרוג) מחליף תשובת מדיה מעל ~125KB בקליפ דמה
+// ("אנחנו מגנים עליך!") באורך 5 שניות. בקשת טווח קטנה (120KB) עוברת
+// ללא התערבות, ולכן מורידים את הקובץ בחתיכות קטנות במקביל ומחברים אותן
+// ל-Blob מקומי — ממנו גם הנגן וגם ההורדה עובדים תמיד.
+const MEDIA_CHUNK = 120000;
+const MEDIA_PARALLEL = 8;
+
+async function fetchMediaBlob(url, onProgress) {
+  let total = 0;
+  let type = "";
+  try {
+    const probe = await fetch(url, { headers: { Range: "bytes=0-0" } });
+    const cr = probe.headers.get("content-range") || "";
+    const m = /\/(\d+)\s*$/.exec(cr);
+    if (probe.status === 206 && m) total = Number(m[1]);
+    type = probe.headers.get("content-type") || "";
+    try { if (probe.body) await probe.body.cancel(); } catch { /* ignore */ }
+  } catch { /* נופלים לניסיון ישיר */ }
+
+  if (!total) {
+    const res = await fetch(url);
+    if (!res.ok) throw new Error("שגיאה " + res.status);
+    return new Blob([await res.arrayBuffer()], { type: type || "application/octet-stream" });
+  }
+
+  const count = Math.ceil(total / MEDIA_CHUNK);
+  const parts = new Array(count);
+  let next = 0;
+  let received = 0;
+  let failure = null;
+
+  async function worker() {
+    while (!failure && next < count) {
+      const i = next++;
+      const start = i * MEDIA_CHUNK;
+      const end = Math.min(start + MEDIA_CHUNK, total) - 1;
+      try {
+        const res = await fetch(url, { headers: { Range: `bytes=${start}-${end}` } });
+        if (res.status !== 206) {
+          failure = new Error("הסינון החליף חלק מהקובץ — נסה שוב");
+          return;
+        }
+        const buf = await res.arrayBuffer();
+        if (buf.byteLength !== end - start + 1) {
+          failure = new Error("הקובץ התקבל חלקי — נסה שוב");
+          return;
+        }
+        parts[i] = new Blob([buf]);
+        received += buf.byteLength;
+        if (onProgress) onProgress(received, total);
+      } catch {
+        failure = new Error("אין חיבור לשרת — נסה שוב");
+      }
+    }
+  }
+
+  await Promise.all(Array.from({ length: Math.min(MEDIA_PARALLEL, count) }, worker));
+  if (failure) throw failure;
+  return new Blob(parts, { type: type || "application/octet-stream" });
+}
+
 /* ------------------------------------------------------- העדפות מקומיות */
 
 function applyStoredPrefs() {
@@ -467,7 +530,15 @@ function showErrorBanner(message) {
 
 function saveJobs() {
   try {
-    const list = Array.from(state.jobs.values()).slice(-40);
+    // לא שומרים blobUrl (כתובת blob מקומית שמתה עם סגירת הדף) ולא שדות עבודה
+    const list = Array.from(state.jobs.values()).slice(-40).map((j) => {
+      const copy = { ...j };
+      delete copy.blobUrl;
+      delete copy._mediaPromise;
+      delete copy._mediaPct;
+      delete copy._mediaError;
+      return copy;
+    });
     localStorage.setItem(JOBS_KEY, JSON.stringify(list));
   } catch { /* ignore */ }
 }
@@ -568,6 +639,149 @@ function addJob(job) {
   renderQueue();
 }
 
+/* ------------------------------------------- טעינת הקובץ לנגן ולהורדה */
+
+function playerNoteHtml(job) {
+  if (job._mediaError) return `<span>⚠️ ${escapeHtml(job._mediaError)}</span>`;
+  if (job._mediaPromise) {
+    return `<span class="spinner"></span><span>טוען את הקובץ…</span><b data-pct>${job._mediaPct || 0}%</b>`;
+  }
+  return `<button class="ghost-btn small" data-act="load">▶ טען לנגן</button>
+          <span>הקובץ נטען בחתיכות קטנות כדי לעקוף את הסינון</span>`;
+}
+
+function paintPlayer(job) {
+  const root = document.getElementById("job-" + job.id);
+  if (!root) return;
+  const media = root.querySelector(".job-player video, .job-player audio");
+  const note = root.querySelector("[data-note]");
+  if (!media || !note) return;
+  if (job.blobUrl) {
+    if (media.src !== job.blobUrl) media.src = job.blobUrl;
+    note.hidden = true;
+    note.innerHTML = "";
+    return;
+  }
+  note.hidden = false;
+  note.innerHTML = playerNoteHtml(job);
+  const load = note.querySelector("[data-act=load]");
+  if (load) load.addEventListener("click", () => ensureJobMedia(job).catch(() => {}));
+}
+
+/** מוריד את הקובץ בחתיכות ל-Blob מקומי ומחזיר כתובת blob לשימוש הנגן/ההורדה. */
+function ensureJobMedia(job) {
+  if (job.blobUrl) return Promise.resolve(job.blobUrl);
+  if (job._mediaPromise) return job._mediaPromise;
+  job._mediaError = null;
+  job._mediaPct = 0;
+  job._mediaPromise = fetchMediaBlob(
+    `${WORKER}/audio/stream?id=${encodeURIComponent(job.id)}`,
+    (got, total) => {
+      job._mediaPct = total ? Math.round((got / total) * 100) : 0;
+      const root = document.getElementById("job-" + job.id);
+      const pct = root && root.querySelector("[data-pct]");
+      if (pct) pct.textContent = job._mediaPct + "%";
+    },
+  ).then((blob) => {
+    job._mediaPromise = null;
+    job.blobUrl = URL.createObjectURL(blob);
+    paintPlayer(job);
+    return job.blobUrl;
+  }).catch((err) => {
+    job._mediaPromise = null;
+    job._mediaError = (err && err.message) || "לא הצלחתי לטעון את הקובץ";
+    paintPlayer(job);
+    throw err;
+  });
+  paintPlayer(job);
+  return job._mediaPromise;
+}
+
+function saveFileName(job) {
+  const raw = String(job.filename || job.title || "audio-studio").trim() || "audio-studio";
+  if (/\.[A-Za-z0-9]+$/.test(raw)) return raw;
+  const isVideo = job.kind === "video" || String(job.format || "").toLowerCase() === "mp4";
+  const ext = isVideo ? "mp4" : (String(job.format || "mp3").toLowerCase() || "mp3");
+  return `${raw}.${ext}`;
+}
+
+function triggerSave(blob, name) {
+  const url = URL.createObjectURL(blob);
+  const a = document.createElement("a");
+  a.href = url;
+  a.download = name;
+  document.body.appendChild(a);
+  a.click();
+  a.remove();
+  setTimeout(() => URL.revokeObjectURL(url), 60000);
+}
+
+async function downloadJobMedia(job, btn, root) {
+  if (btn.dataset.busy === "1") return;
+  btn.dataset.busy = "1";
+  const label = btn.textContent;
+  const track = root && root.querySelector("[data-dltrack]");
+  const fill = root && root.querySelector("[data-dlbar]");
+  const status = root && root.querySelector("[data-dlstatus]");
+  const show = (pct) => {
+    if (track) track.hidden = false;
+    if (fill) fill.style.width = pct + "%";
+    btn.textContent = `מוריד… ${pct}%`;
+  };
+  try {
+    const name = saveFileName(job);
+    if (job.blobUrl) {
+      const a = document.createElement("a");
+      a.href = job.blobUrl;
+      a.download = name;
+      document.body.appendChild(a);
+      a.click();
+      a.remove();
+    } else {
+      show(0);
+      const blob = await fetchMediaBlob(
+        `${WORKER}/audio/file?id=${encodeURIComponent(job.id)}`,
+        (got, total) => show(total ? Math.round((got / total) * 100) : 0),
+      );
+      triggerSave(blob, name);
+    }
+    if (track) track.hidden = true;
+    if (status) {
+      status.hidden = false;
+      status.textContent = `✅ הקובץ ירד למחשב${job.size_text ? " (" + job.size_text + ")" : ""} — בדוק את תיקיית ההורדות`;
+    }
+    toast("הקובץ ירד למחשב: " + name, "ok", 6000);
+  } catch (err) {
+    if (track) track.hidden = true;
+    if (status) {
+      status.hidden = false;
+      status.textContent = "⚠️ " + ((err && err.message) || "ההורדה נכשלה — נסה שוב");
+    }
+    toast((err && err.message) || "ההורדה נכשלה", "err", 7000);
+  } finally {
+    btn.dataset.busy = "";
+    btn.textContent = label;
+  }
+}
+
+async function openJobMedia(job) {
+  const win = window.open("", "_blank");
+  try {
+    if (win) {
+      win.document.write(
+        "<p style='font-family:sans-serif;direction:rtl;padding:24px'>טוען את הקובץ…</p>",
+      );
+      win.document.close();
+    }
+    const url = await ensureJobMedia(job);
+    if (win) win.location.href = url;
+    else window.open(url, "_blank");
+  } catch (err) {
+    if (win) win.close();
+    toast((err && err.message) || "לא הצלחתי לפתוח את הקובץ", "err", 7000);
+  }
+}
+
 function renderQueue() {
   const queue = $("#queue");
   const jobs = Array.from(state.jobs.values())
@@ -590,10 +804,21 @@ function renderQueue() {
     const cancel = root.querySelector("[data-act=cancel]");
     const del = root.querySelector("[data-act=delete]");
     const retry = root.querySelector("[data-act=retry]");
+    const dl = root.querySelector("[data-act=download]");
+    const open = root.querySelector("[data-act=open]");
     if (cancel) cancel.addEventListener("click", () => cancelJob(job.id));
     if (del) del.addEventListener("click", () => deleteJob(job.id));
     if (retry) retry.addEventListener("click", () => retryJob(job.id));
+    if (dl) dl.addEventListener("click", () => downloadJobMedia(job, dl, root));
+    if (open) open.addEventListener("click", () => openJobMedia(job));
+    if (job.state === "done") paintPlayer(job);
   });
+
+  // החדשה ביותר שנמצאת — טוענים לה את הנגן מיד; הישנות יותר נטענות בלחיצה
+  const newest = jobs[0];
+  if (newest && newest.state === "done" && !newest.blobUrl && !newest._mediaPromise && !newest._mediaError) {
+    ensureJobMedia(newest).catch(() => {});
+  }
 }
 
 function jobCard(job) {
@@ -608,17 +833,19 @@ function jobCard(job) {
     cancelled: `<span class="badge err">בוטל</span>`,
   }[job.state] || "";
 
-  const fileUrl = `${WORKER}/audio/file?id=${encodeURIComponent(job.id)}`;
-  const streamUrl = `${WORKER}/audio/stream?id=${encodeURIComponent(job.id)}`;
-
   const qualityText = isVideo
     ? `MP4${job.height ? " · " + job.height + "p" : ""}`
     : `${escapeHtml((job.format || "").toUpperCase())}${job.quality ? " · " + escapeHtml(job.quality) + " kbps" : ""}`;
 
   const player = isVideo
-    ? `<video class="job-video" controls preload="metadata" playsinline src="${streamUrl}"></video>`
-    : `<audio controls preload="metadata" src="${streamUrl}"></audio>`;
-
+    ? `<div class="job-player">
+         <video class="job-video" controls playsinline preload="metadata"></video>
+         <div class="player-note" data-note hidden></div>
+       </div>`
+    : `<div class="job-player">
+         <audio controls preload="metadata"></audio>
+         <div class="player-note" data-note hidden></div>
+       </div>`;
   return `
   <div class="job state-${job.state}" id="job-${escapeHtml(job.id)}">
     <div class="job-top">
@@ -650,10 +877,13 @@ function jobCard(job) {
 
     ${job.state === "done" ? player : ""}
 
+    ${job.state === "done" ? `<div class="dl-track" data-dltrack hidden><span data-dlbar></span></div>
+      <p class="dl-status" data-dlstatus hidden></p>` : ""}
+
     <div class="job-actions">
       ${job.state === "done"
-        ? `<a class="primary-btn" style="text-decoration:none" href="${fileUrl}">⬇ הורד למחשב</a>
-           <a class="ghost-btn" style="text-decoration:none" href="${streamUrl}" target="_blank" rel="noopener">${isVideo ? "פתיחה בנגן מלא" : "האזנה בכרטיסייה"}</a>`
+        ? `<button class="primary-btn" data-act="download">⬇ הורד למחשב</button>
+           <button class="ghost-btn" data-act="open">${isVideo ? "פתיחה בנגן מלא" : "האזנה בכרטיסייה"}</button>`
         : ""}
       ${job.state === "error" ? `<button class="ghost-btn" data-act="retry">נסה שוב</button>` : ""}
       ${active ? `<button class="ghost-btn" data-act="cancel">בטל</button>` : ""}
@@ -674,6 +904,10 @@ async function cancelJob(id) {
 
 function deleteJob(id) {
   stopPolling(id);
+  const job = state.jobs.get(id);
+  if (job && job.blobUrl) {
+    try { URL.revokeObjectURL(job.blobUrl); } catch { /* ignore */ }
+  }
   state.jobs.delete(id);
   saveJobs();
   renderQueue();
@@ -769,27 +1003,71 @@ async function loadLibrary() {
       </p>
       <div class="lib-actions">
         <button class="ghost-btn small" data-play="${escapeHtml(it.stream || "")}" data-kind="${video ? "video" : "audio"}">${video ? "צפה" : "נגן"}</button>
-        <a class="ghost-btn small" style="text-decoration:none" href="${WORKER}${escapeHtml(it.url || "")}">⬇ הורד</a>
+        <button class="ghost-btn small" data-dlib="${escapeHtml(it.url || "")}" data-file="${escapeHtml(it.file || (it.title || "audio-studio") + (video ? ".mp4" : ".mp3"))}">⬇ הורד</button>
       </div>
+      <p class="lib-note" hidden></p>
       <div class="lib-player" hidden></div>
     </div>`;
   }).join("");
 
   $$("[data-play]", box).forEach((btn) => {
-    btn.addEventListener("click", () => {
+    btn.addEventListener("click", async () => {
       const card = btn.closest(".lib-card");
       const holder = card.querySelector(".lib-player");
+      const note = card.querySelector(".lib-note");
       if (!holder.hidden) {
         holder.hidden = true;
         holder.innerHTML = "";
         return;
       }
+      if (btn.dataset.busy === "1") return;
+      btn.dataset.busy = "1";
+      const label = btn.textContent;
       $$(".lib-player", box).forEach((p) => { p.hidden = true; p.innerHTML = ""; });
-      const src = WORKER + btn.dataset.play;
-      holder.innerHTML = btn.dataset.kind === "video"
-        ? `<video controls autoplay playsinline src="${src}"></video>`
-        : `<audio controls autoplay src="${src}"></audio>`;
+      if (note) note.hidden = true;
       holder.hidden = false;
+      holder.innerHTML = `<p class="player-note"><span class="spinner"></span><span>טוען את הקובץ…</span><b data-pct>0%</b></p>`;
+      try {
+        const blob = await fetchMediaBlob(WORKER + btn.dataset.play, (got, total) => {
+          const pct = holder.querySelector("[data-pct]");
+          if (pct) pct.textContent = (total ? Math.round((got / total) * 100) : 0) + "%";
+        });
+        const url = URL.createObjectURL(blob);
+        holder.innerHTML = btn.dataset.kind === "video"
+          ? `<video controls autoplay playsinline src="${url}"></video>`
+          : `<audio controls autoplay src="${url}"></audio>`;
+      } catch (err) {
+        holder.hidden = true;
+        holder.innerHTML = "";
+        if (note) { note.hidden = false; note.textContent = "⚠️ " + ((err && err.message) || "הטעינה נכשלה"); }
+      } finally {
+        btn.dataset.busy = "";
+        btn.textContent = label;
+      }
+    });
+  });
+
+  $$("[data-dlib]", box).forEach((btn) => {
+    btn.addEventListener("click", async () => {
+      if (btn.dataset.busy === "1") return;
+      btn.dataset.busy = "1";
+      const label = btn.textContent;
+      const card = btn.closest(".lib-card");
+      const note = card && card.querySelector(".lib-note");
+      btn.textContent = "מוריד… 0%";
+      try {
+        const blob = await fetchMediaBlob(WORKER + btn.dataset.dlib, (got, total) => {
+          btn.textContent = "מוריד… " + (total ? Math.round((got / total) * 100) : 0) + "%";
+        });
+        triggerSave(blob, btn.dataset.file || "audio-studio");
+        if (note) { note.hidden = false; note.textContent = "✅ הקובץ ירד למחשב"; }
+      } catch (err) {
+        if (note) { note.hidden = false; note.textContent = "⚠️ " + ((err && err.message) || "ההורדה נכשלה"); }
+        toast((err && err.message) || "ההורדה נכשלה", "err", 7000);
+      } finally {
+        btn.dataset.busy = "";
+        btn.textContent = label;
+      }
     });
   });
 }

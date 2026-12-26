@@ -340,6 +340,34 @@ html[data-theme="light"] .ic-moon { display: block; }
 .job-actions { display: flex; gap: 8px; margin-top: 13px; flex-wrap: wrap; }
 .job-actions .ghost-btn, .job-actions .primary-btn { padding: 8px 14px; font-size: .8rem; }
 
+/* ---------- הורדה בחתיכות (עקיפת הסינון) ---------- */
+.player-note {
+  display: flex; align-items: center; gap: 10px; flex-wrap: wrap;
+  margin: 10px 0 0; padding: 10px 13px; border-radius: 12px;
+  background: var(--bg-soft); border: 1px solid var(--border);
+  font-size: .8rem; color: var(--text-dim);
+}
+.player-note[hidden] { display: none; }
+.player-note .ghost-btn.small { padding: 5px 11px; font-size: .76rem; }
+.player-note b { margin-inline-start: auto; font-variant-numeric: tabular-nums; color: var(--text); }
+.spinner {
+  width: 14px; height: 14px; border-radius: 50%; flex: none;
+  border: 2px solid var(--border-strong); border-top-color: var(--brand-1);
+  animation: spin .8s linear infinite;
+}
+@keyframes spin { to { transform: rotate(360deg); } }
+.dl-track { margin-top: 11px; height: 6px; border-radius: 999px; background: var(--border); overflow: hidden; }
+.dl-track[hidden] { display: none; }
+.dl-track span {
+  display: block; height: 100%; width: 0; border-radius: 999px;
+  background: linear-gradient(90deg, var(--brand-1), var(--brand-2));
+  transition: width .25s linear;
+}
+.dl-status { margin: 8px 0 0; font-size: .8rem; color: var(--text-dim); }
+.dl-status[hidden] { display: none; }
+.lib-note { margin: 8px 0 0; font-size: .78rem; color: var(--text-dim); }
+.lib-note[hidden] { display: none; }
+
 /* ---------- ספרייה ---------- */
 .folder-hint { margin: -6px 0 18px; color: var(--text-faint); font-size: .8rem; direction: ltr; text-align: right; }
 .library { display: grid; grid-template-columns: repeat(auto-fill, minmax(255px, 1fr)); gap: 13px; }
