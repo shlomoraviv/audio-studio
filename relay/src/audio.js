@@ -109,7 +109,14 @@ function json(value, status = 200, extra = {}) {
 export function fromSite(request) {
   const origin = request.headers.get('origin') ?? '';
   const referer = request.headers.get('referer') ?? '';
+  let selfOrigin = '';
+  try {
+    selfOrigin = new URL(request.url).origin;
+  } catch {
+    selfOrigin = '';
+  }
   return (
+    (selfOrigin !== '' && (origin === selfOrigin || referer.startsWith(`${selfOrigin}/`))) ||
     origin === `https://${SITE_HOST}` ||
     origin.startsWith('http://localhost:') ||
     origin.startsWith('http://127.0.0.1:') ||

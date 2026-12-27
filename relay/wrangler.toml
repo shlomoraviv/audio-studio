@@ -2,3 +2,7 @@ name = "audio-studio"
 main = "src/index.js"
 compatibility_date = "2026-12-01"
 workers_dev = true
+
+[[kv_namespaces]]
+binding = "STUDIO_ASSETS"
+id = "a722c4f5ff3845c0add49ea31dd5fa80"

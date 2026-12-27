@@ -1,61 +1,64 @@
 /**
- * מרכז המדיה — Worker ממסר להורדות בענן.
+ * מחשבון רביב דיגיטלי — Worker מאחורי האתר.
  *
- * האתר הסטטי (GitHub Pages) לא יכול להריץ שרת, ולכן הוא מדבר רק עם
- * ה-Worker הזה (דומיין שמותר גם מאחורי סינון). ה-Worker:
- *
- *   - שולח את ההורדה ל-GitHub Actions במאגר shlomoraviv/audio-studio
- *     (שם יורד השמע ברשת נקייה דרך WARP + PO Token),
- *   - עוקב אחרי הריצה וקורא את מצב התוצאה מ-Release,
- *   - מגיש את הקובץ עצמו, כולל טווחים (Range) וניגון ישיר,
- *   - מחזיר תמונות ממוזערות (כדי שהדפדפן לא צריך לפנות ליוטיוב),
- *   - מספק מידע על הסרטון לפני ההורדה (oEmbed / InnerTube).
- *
- * כל בקשה שמפעילה משהו (יצירת הורדה, ביטול, אבחון) מוגנת בבדיקת Origin
- * של האתר. הקובץ עצמו מוגש לפי מזהה אקראי (tag) ולכן אינו ניתן לניחוש.
+ *   - /gate/*  שער הכניסה: בדיקת סיסמה בצד השרת (PBKDF2 מול secret), עוגיית סשן
+ *              חתומה (HMAC, HttpOnly), והגשת קובצי האפליקציה מתוך KV פרטי.
+ *   - /audio/* ו-/ai/*  נגישים רק עם עוגיית סשן תקפה. אין דרך לעקוף את השער
+ *              או לגשת לנתיבים האלה בלי לעבור קודם דרך סיסמה נכונה.
+ *   - /health  מחזיר רק ok (בלי מידע על המערכת).
  */
 import { handleAudio } from './audio.js';
 import { handleAi } from './ai.js';
+import { handleGate, isAuthed, GATE_PAGE_URL } from './gate.js';
+
+const CORS = {
+  'access-control-allow-origin': '*',
+  'access-control-allow-headers': 'content-type, range, x-ai-key',
+  'access-control-allow-methods': 'GET, POST, OPTIONS, HEAD',
+};
 
 export default {
   async fetch(request, env) {
     const url = new URL(request.url);
     if (request.method === 'OPTIONS') {
-      return new Response(null, {
-        status: 204,
-        headers: {
-          'access-control-allow-origin': '*',
-          'access-control-allow-headers': 'content-type, range, x-ai-key',
-          'access-control-allow-methods': 'GET, POST, OPTIONS, HEAD',
-        },
-      });
+      return new Response(null, { status: 204, headers: CORS });
     }
-    if (url.pathname === '/' || url.pathname === '/health') {
-      return Response.json({
-        ok: true,
-        what: 'מרכז המדיה — ממסר הורדות בענן',
-        routes: [
-          '/audio/config',
-          '/audio/search?q=...',
-          '/audio/info?v=ID',
-          '/audio/thumb?v=ID',
-          '/audio/jobs',
-          '/audio/job?id=TAG',
-          '/audio/file?id=TAG',
-          '/audio/stream?id=TAG',
-          '/audio/cancel?id=TAG',
-          '/audio/library',
-          '/audio/diagnostics',
-          '/ai/chat',
-          '/ai/models',
-        ],
-        agent: Boolean(env.GITHUB_TOKEN),
-      });
+    if (url.pathname === '/health') {
+      return Response.json({ ok: true });
     }
-    if (url.pathname.startsWith('/audio/') || url.pathname === '/audio') {
-      return handleAudio(request, env, url);
+    if (url.pathname === '/gate' || url.pathname.startsWith('/gate/')) {
+      return handleGate(request, env, url);
     }
-    if (url.pathname.startsWith('/ai/') || url.pathname === '/ai') {
+    if (url.pathname === '/') {
+      let authed = false;
+      try {
+        authed = await isAuthed(request, env);
+      } catch {
+        authed = false;
+      }
+      return Response.redirect(authed ? `${url.origin}/gate/app/` : GATE_PAGE_URL, 302);
+    }
+    if (
+      url.pathname === '/audio' ||
+      url.pathname.startsWith('/audio/') ||
+      url.pathname === '/ai' ||
+      url.pathname.startsWith('/ai/')
+    ) {
+      let authed = false;
+      try {
+        authed = await isAuthed(request, env);
+      } catch {
+        authed = false;
+      }
+      if (!authed) {
+        return Response.json(
+          { ok: false, error: 'נדרשת סיסמה — התחבר דרך עמוד הכניסה.' },
+          { status: 401, headers: { 'cache-control': 'no-store' } },
+        );
+      }
+      if (url.pathname === '/audio' || url.pathname.startsWith('/audio/')) {
+        return handleAudio(request, env, url);
+      }
       return handleAi(request, env, url);
     }
     return Response.json({ ok: false, error: 'not found' }, { status: 404 });
