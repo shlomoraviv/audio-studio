@@ -270,13 +270,13 @@ async function runPhase(env, runId) {
   if (current.includes('פרסום')) {
     phase = { percent: 95, phase: 'publishing', message: 'מפרסם את הקובץ — עוד רגע…' };
   } else if (current.includes('העלאת')) {
-    phase = { percent: 88, phase: 'downloading', message: 'הסוכן מעלה את הקובץ…' };
+    phase = { percent: 88, phase: 'uploading', message: 'הסוכן מעלה את הקובץ…' };
   } else if (current.includes('הורדת המדיה')) {
     phase = { percent: 62, phase: 'downloading', message: 'הסוכן מוריד את הקובץ מיוטיוב…' };
-  } else if (current.includes('PO Token') || current.includes('WARP')) {
-    phase = { percent: 34, phase: 'downloading', message: 'הסוכן מתחבר ליוטיוב (PO Token ו-WARP)…' };
+  } else if (current.includes('PO Token') || current.includes('WARP') || current.includes('הכנת הסוכן') || current.includes('yt-dlp')) {
+    phase = { percent: 20, phase: 'preparing', message: 'הסוכן מכין את הכלים ומתחבר ליוטיוב…' };
   } else {
-    phase = { percent: 18, phase: 'queued', message: 'הסוכן מתכונן — מכין את הכלים שלו…' };
+    phase = { percent: 12, phase: 'preparing', message: 'הסוכן מתכונן — מכין את הכלים שלו…' };
   }
   memoSet(key, phase, 2000);
   return phase;
@@ -1122,9 +1122,11 @@ function jsonAfter(html, marker) {
   return null;
 }
 
-async function htmlSearch(query) {
+async function htmlSearch(query, sort) {
+  // sp=CAMSAhAB הוא המסנן של יוטיוב "מיין לפי מספר צפיות" (אותו פרמטר של InnerTube)
+  const sp = sort === 'views' ? '&sp=CAMSAhAB' : '';
   const res = await fetch(
-    `https://www.youtube.com/results?search_query=${encodeURIComponent(query)}&hl=he&gl=IL`,
+    `https://www.youtube.com/results?search_query=${encodeURIComponent(query)}${sp}&hl=he&gl=IL`,
     {
       headers: { 'user-agent': UA, 'accept-language': 'he-IL,he;q=0.9' },
       signal: AbortSignal.timeout(9000),
@@ -1136,6 +1138,36 @@ async function htmlSearch(query) {
   return data ? extractVideos(data, 30) : [];
 }
 
+/** הראשון מבין החיפושים המקבילים שמחזיר תוצאות — לא ממתינים לשרת האיטי. */
+function firstResults(promises) {
+  return new Promise((resolve) => {
+    let pending = promises.length;
+    let done = false;
+    if (!pending) {
+      resolve([]);
+      return;
+    }
+    for (const promise of promises) {
+      Promise.resolve(promise)
+        .then((items) => {
+          if (done) return;
+          if (Array.isArray(items) && items.length) {
+            done = true;
+            resolve(items);
+            return;
+          }
+          pending -= 1;
+          if (pending === 0) resolve([]);
+        })
+        .catch(() => {
+          if (done) return;
+          pending -= 1;
+          if (pending === 0) resolve([]);
+        });
+    }
+  });
+}
+
 async function searchYouTube(query, limit, sort) {
   const clean = cleanText(query).slice(0, 200);
   const cacheKey = `search:${sort}:${clean}`;
@@ -1143,20 +1175,13 @@ async function searchYouTube(query, limit, sort) {
   if (cached && Array.isArray(cached.items)) {
     return { ...cached, count: Math.min(limit, cached.items.length), items: cached.items.slice(0, limit) };
   }
-  let items = [];
-  try {
-    items = await innertubeSearch(clean, sort);
-  } catch {
-    items = [];
-  }
-  if (!items.length) {
-    try {
-      items = await htmlSearch(clean);
-    } catch {
-      items = [];
-    }
-  }
-  if (sort === 'views') items = items.slice().sort((a, b) => (b.views || 0) - (a.views || 0));
+  // שני המסלולים במקביל: דף התוצאות הרגיל עונה בשנייה, ו-InnerTube משמש גיבוי
+  // (הוא לבדו היה ממתין עד 9 שניות ואז נכשל). הראשון שמחזיר תוצאות מנצח.
+  let items = await firstResults([
+    htmlSearch(clean, sort).catch(() => []),
+    innertubeSearch(clean, sort).catch(() => []),
+  ]);
+  if (sort === 'views') items.sort((a, b) => (b.views || 0) - (a.views || 0));
   if (!items.length) {
     return { ok: false, error: 'לא נמצאו תוצאות ביוטיוב לחיפוש הזה.', query: clean, count: 0, items: [] };
   }

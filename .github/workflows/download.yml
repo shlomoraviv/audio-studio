@@ -68,27 +68,36 @@ jobs:
         with:
           python-version: "3.12"
 
-      # ffmpeg מותקן מראש על המכונות של GitHub, ולכן מתקינים אותו רק
-      # אם באמת חסר — התקנה מיותרת מוסיפה דקות שלמות להמתנה.
-      # את yt-dlp מתקינים עם uv (מהיר בהרבה מ-pip) אם הוא זמין על המכונה.
-      - name: הכנת yt-dlp ו-ffmpeg
+      # כל ההכנות במכה אחת ובמקביל — חוסך כ-15 שניות מהמתנה:
+      #   * קונטיינר PO Token נמשך ברקע (docker pull) בזמן ש-apt מתקין את השאר.
+      #   * apt אחד מתקין ffmpeg (מיזוג/המרה), cloudflare-warp (כתובת יציאה
+      #     נקייה) ואת yt-dlp עצמו דרך uv (מהיר בכמה שניות).
+      #   * WARP עולה אחרי ההתקנה, ושרת ה-PO Token ממתין לו.
+      - name: הכנת הסוכן, PO Token ו-WARP
         run: |
           set -euo pipefail
-          if ! command -v ffmpeg >/dev/null 2>&1; then
-            echo "ffmpeg חסר — מתקין"
-            sudo apt-get update -qq
-            sudo apt-get install -y -qq ffmpeg
-          fi
+
+          (
+            docker pull -q brainicism/bgutil-ytdlp-pot-provider:latest
+            docker rm -f bgutil >/dev/null 2>&1 || true
+            docker run -d --name bgutil -p 4416:4416 brainicism/bgutil-ytdlp-pot-provider:latest
+          ) > /tmp/pot.log 2>&1 &
+          POT_JOB=$!
+
+          curl -fsSL https://pkg.cloudflareclient.com/pubkey.gpg | sudo gpg --yes --dearmor -o /usr/share/keyrings/cloudflare-warp-archive-keyring.gpg || true
+          echo "deb [signed-by=/usr/share/keyrings/cloudflare-warp-archive-keyring.gpg] https://pkg.cloudflareclient.com/ $(lsb_release -cs) main" | sudo tee /etc/apt/sources.list.d/cloudflare-client.list >/dev/null
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq ffmpeg cloudflare-warp
+
           UV="$(command -v uv 2>/dev/null || true)"
-          [ -z "$UV" ] && [ -x "$HOME/.local/bin/uv" ] && UV="$HOME/.local/bin/uv"
+          if [ -z "$UV" ] && [ -x "$HOME/.local/bin/uv" ]; then UV="$HOME/.local/bin/uv"; fi
           if [ -z "$UV" ]; then
-            # uv אינו ב-PATH — מתקינים אותו עצמו בשניות (בלי sudo)
             curl -LsSf https://astral.sh/uv/install.sh -o /tmp/uv-install.sh \
               && sh /tmp/uv-install.sh >/dev/null 2>&1 || true
             [ -x "$HOME/.local/bin/uv" ] && UV="$HOME/.local/bin/uv"
           fi
           if [ -n "$UV" ]; then
-            echo "מתקין עם uv (מהיר)"
+            echo "מתקין yt-dlp עם uv (מהיר)"
             "$UV" venv --quiet .venv
             "$UV" pip install --quiet --python .venv/bin/python yt-dlp bgutil-ytdlp-pot-provider
             export PATH="$PWD/.venv/bin:$PATH"
@@ -100,6 +109,22 @@ jobs:
           fi
           echo "yt-dlp:  $(yt-dlp --version)"
           echo "ffmpeg:  $(ffmpeg -version | head -1)"
+
+          warp-cli --accept-tos registration new || true
+          warp-cli --accept-tos mode proxy || true
+          warp-cli --accept-tos proxy port 40000 || true
+          warp-cli --accept-tos connect || true
+
+          wait "$POT_JOB" || { echo "❌ שרת PO Token נכשל"; tail -20 /tmp/pot.log; exit 1; }
+          for i in $(seq 1 20); do
+            if curl -s -m 5 http://127.0.0.1:4416/ping; then echo " <- pot ready"; break; fi
+            sleep 1
+          done
+          for i in $(seq 1 20); do
+            if curl -s -m 8 -x socks5://127.0.0.1:40000 https://www.cloudflare.com/cdn-cgi/trace | grep -qE "^ip="; then break; fi
+            sleep 1
+          done
+          curl -s -m 20 -x socks5://127.0.0.1:40000 https://www.cloudflare.com/cdn-cgi/trace | grep -E "^(ip|warp)=" || true
 
       # יוטיוב דורשת מכתובות IP של שרתים אימות אנושי ("Sign in to confirm
       # you're not a bot"). עם קוקיז של דפדפן מחובר (הסוד YT_COOKIES)
@@ -115,47 +140,6 @@ jobs:
             echo "ℹ️  לא הוגדר סוד YT_COOKIES — מסתמכים על WARP ו-PO Token"
           fi
 
-      # שרת PO Token + WARP במקביל — כל אחת מהן לוקחת כ-20-70 שניות לבד,
-      # וכשהיא רצה במקביל הן מסתיימות יחד:
-      #   * PO Token: קונטיינר מוכן של bgutil (חוסך את הבנייה של 70 השניות);
-      #     מייצר את ההוכחה שיוטיוב דורשת מתוך הדף עצמו.
-      #   * WARP: כתובת יציאה של Cloudflare — חלק מכתובות היציאה מתקבלות על
-      #     ידי יוטיוב, והסקריפט יודע להחליף זהות אם כתובת מסרבת.
-      - name: הפעלת שרת PO Token ו-WARP במקביל
-        run: |
-          set -euo pipefail
-
-          (
-            docker pull -q brainicism/bgutil-ytdlp-pot-provider:latest
-            docker run -d --name bgutil -p 4416:4416 brainicism/bgutil-ytdlp-pot-provider:latest
-          ) > /tmp/pot.log 2>&1 &
-          POT_JOB=$!
-
-          (
-            curl -fsSL https://pkg.cloudflareclient.com/pubkey.gpg | sudo gpg --yes --dearmor -o /usr/share/keyrings/cloudflare-warp-archive-keyring.gpg || true
-            echo "deb [signed-by=/usr/share/keyrings/cloudflare-warp-archive-keyring.gpg] https://pkg.cloudflareclient.com/ $(lsb_release -cs) main" | sudo tee /etc/apt/sources.list.d/cloudflare-client.list
-            sudo apt-get update -qq
-            sudo apt-get install -y cloudflare-warp
-            warp-cli --accept-tos registration new || true
-            warp-cli --accept-tos mode proxy || true
-            warp-cli --accept-tos proxy port 40000 || true
-            warp-cli --accept-tos connect || true
-          ) > /tmp/warp.log 2>&1 &
-          WARP_JOB=$!
-
-          wait "$POT_JOB" || { echo "❌ שרת PO Token נכשל"; tail -20 /tmp/pot.log; exit 1; }
-          wait "$WARP_JOB" || { echo "❌ WARP נכשל"; tail -20 /tmp/warp.log; exit 1; }
-
-          for i in $(seq 1 20); do
-            if curl -s -m 5 http://127.0.0.1:4416/ping; then echo " <- pot ready"; break; fi
-            sleep 1
-          done
-          for i in $(seq 1 20); do
-            if curl -s -m 8 -x socks5://127.0.0.1:40000 https://www.cloudflare.com/cdn-cgi/trace | grep -qE "^ip="; then break; fi
-            sleep 1
-          done
-          curl -s -m 20 -x socks5://127.0.0.1:40000 https://www.cloudflare.com/cdn-cgi/trace | grep -E "^(ip|warp)=" || true
-
       - name: הורדת המדיה
         run: |
           bash scripts/gh_fetch.sh \
@@ -166,17 +150,6 @@ jobs:
             "${{ inputs.tag }}" \
             "${{ inputs.mode }}" \
             "${{ inputs.video_height }}"
-
-      # גם אם ההורדה נכשלה אנחנו מעלים את התיקייה, כדי שאפשר יהיה לקבל
-      # הודעת שגיאה אמיתית (error.json) במקום סתם "הריצה נכשלה".
-      - name: העלאת התוצאה
-        if: always()
-        uses: actions/upload-artifact@v4
-        with:
-          name: audio
-          path: out/
-          if-no-files-found: error
-          retention-days: 7
 
       # פרסום כ-Release: האתר קורא מכאן את המצב (meta.json או error.json
       # בגוף ה-Release) ומגיש את הקובץ עצמו דרך Worker בדומיין מותר.

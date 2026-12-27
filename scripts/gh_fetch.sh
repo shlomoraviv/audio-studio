@@ -39,12 +39,13 @@ esac
 PROXY="${GH_FETCH_PROXY:-socks5://127.0.0.1:40000}"
 POT="--extractor-args youtubepot-bgutilhttp:base_url=http://127.0.0.1:4416"
 ROUNDS="${GH_FETCH_ROUNDS:-8}"
-ATTEMPTS="${GH_FETCH_ATTEMPTS:-2}"
 WORKDIR="$(mktemp -d)"
 
-# לקוחות יוטיוב שמתחלפים בין הניסיונות. הראשון הוא ברירת המחדל של yt-dlp
-# (tv) — הוא הכי אמין כשה-IP של WARP מתקבל; האחרים משמשים גיבוי.
-CLIENTS=("" "web_safari" "android_vr" "ios" "tv_simply" "mweb")
+# לקוחות יוטיוב מהירים בלבד. ברירת המחדל (tv) היא הכמעט־יחידה שעובדת,
+# ולכן היא מנסה פעמיים בכל סבב (לפעמים הכתובת נוצרת מחדש), ואחריה
+# לקוחות מהירים שגם כשהם נכשלים נכשלים בשנייה. לקוחות כמו web_safari,
+# tv_simply ו-mweb הוסרו: הם ממתינים דקות ל-PO Token ואז נכשלים תמיד.
+CLIENTS=("" "" "android_vr" "ios")
 
 mkdir -p "$OUTDIR"
 
@@ -82,19 +83,38 @@ fi
 # ---------------------------------------------------------------- WARP
 # כל סבב אחרי הראשון מקבל זהות WARP חדשה וכתובת יציאה חדשה: יוטיוב מסרבת
 # לחלק מכתובות היציאה של WARP, והחלפת הזהות היא מה שמוציא מסבב תקוע.
+proxy_ip() {
+  curl -s -m 5 -x "$PROXY" https://www.cloudflare.com/cdn-cgi/trace 2>/dev/null \
+    | sed -n 's/^ip=//p' | head -1 || true
+}
+
 rotate() {
   if ! command -v warp-cli >/dev/null 2>&1; then
     return 0
   fi
-  warp-cli --accept-tos disconnect >/dev/null 2>&1
-  warp-cli --accept-tos registration delete >/dev/null 2>&1
-  sleep 1
-  warp-cli --accept-tos registration new >/dev/null 2>&1
-  warp-cli --accept-tos mode proxy >/dev/null 2>&1
-  warp-cli --accept-tos proxy port 40000 >/dev/null 2>&1
-  warp-cli --accept-tos connect >/dev/null 2>&1
-  sleep 5
-  curl -s -m 8 -x "$PROXY" https://www.cloudflare.com/cdn-cgi/trace 2>/dev/null | grep -E "^ip=" || true
+  local before after attempt i
+  before="$(proxy_ip)"
+  for attempt in 1 2; do
+    warp-cli --accept-tos disconnect >/dev/null 2>&1 || true
+    warp-cli --accept-tos registration delete >/dev/null 2>&1 || true
+    sleep 0.4
+    warp-cli --accept-tos registration new >/dev/null 2>&1 || true
+    warp-cli --accept-tos mode proxy >/dev/null 2>&1 || true
+    warp-cli --accept-tos proxy port 40000 >/dev/null 2>&1 || true
+    warp-cli --accept-tos connect >/dev/null 2>&1 || true
+    after=""
+    for i in $(seq 1 8); do
+      sleep 1
+      after="$(proxy_ip)"
+      if [ -n "$after" ]; then break; fi
+    done
+    if [ -n "$after" ] && [ "$after" != "$before" ]; then
+      echo "🔁 WARP: ${before:-?} → $after"
+      return 0
+    fi
+    echo "⚠️  WARP עדיין על ${after:-?} — מנסה רישום חדש…"
+  done
+  echo "🔁 WARP: ${after:-לא זמין}"
 }
 
 # קוקיז: הפתרון התקני של יט-דל כשהבקשה מגיעה מכתובת IP של שרת
@@ -142,9 +162,8 @@ for ROUND in $(seq 1 "$ROUNDS"); do
   echo ""
   echo "──── סבב $ROUND מתוך $ROUNDS"
 
-  for TRY in $(seq 1 "$ATTEMPTS"); do
+  for CLIENT in "${CLIENTS[@]}"; do
     ATTEMPT_N=$((ATTEMPT_N + 1))
-    CLIENT="${CLIENTS[$(( (ATTEMPT_N - 1) % ${#CLIENTS[@]} ))]}"
     echo "  ▸ ניסיון $ATTEMPT_N (לקוח: ${CLIENT:-ברירת מחדל})"
 
     rm -rf "$WORKDIR"; mkdir -p "$WORKDIR"

@@ -18,10 +18,10 @@ const GEMINI = 'https://generativelanguage.googleapis.com/v1beta';
 const MODEL_RE = /^gemini-[a-z0-9][a-z0-9.\-]{0,48}$/i;
 const KEY_RE = /^[A-Za-z0-9_\-]{16,300}$/;
 const MAX_BODY = 420 * 1024;
-const TOTAL_BUDGET_MS = 45000;
-const MODEL_TIMEOUT_MS = 30000;
-const PRIMARY_ATTEMPTS = 2;
-const RETRY_DELAYS = [200, 500];
+const TOTAL_BUDGET_MS = 20000;
+const MODEL_TIMEOUT_MS = 15000;
+const PRIMARY_ATTEMPTS = 1;
+const RETRY_DELAYS = [150];
 const HEDGE_SIZE = 4;
 const MAX_FALLBACK_MODELS = 8;
 const MODELS_CACHE_TTL_MS = 10 * 60 * 1000;
@@ -461,8 +461,28 @@ async function chat(request) {
 
   if (!result.ok && !isAuthFailure(result)) {
     markModelFailed(model, result);
-    const fallbacks = (await pickFallbackModels(key, model, deadline)).filter((id) => !tried.includes(id));
-    for (let i = 0; i < fallbacks.length && deadline - Date.now() > 2500; i += HEDGE_SIZE) {
+    // לא ממתינים לשליפת רשימת המודלים מגוגל (עד 12 שניות) — משתמשים מיד
+    // במודלים המהירים המוכרים, ובמקביל מנסים לקבל את הרשימה האמיתית לכמה
+    // מאות מילישניות כדי לעדכן את הסדר אם היא כבר במטמון.
+    const modelsPromise = fetchAvailableModels(key, Math.min(deadline, Date.now() + 2500)).catch(() => null);
+    const available = await Promise.race([modelsPromise, sleep(250).then(() => null)]);
+    const seen = new Set([model]);
+    const pool = [];
+    for (const list of [available || [], PREFERRED_MODELS]) {
+      for (const id of list) {
+        if (!seen.has(id) && isUsableModel(id)) {
+          seen.add(id);
+          pool.push(id);
+        }
+      }
+    }
+    const now = Date.now();
+    const sorted = pool.slice().sort((a, b) => rankModel(b) - rankModel(a));
+    const fallbacks = [
+      ...sorted.filter((id) => !modelCooling(id, now)),
+      ...sorted.filter((id) => modelCooling(id, now)),
+    ].slice(0, MAX_FALLBACK_MODELS);
+    for (let i = 0; i < fallbacks.length && deadline - Date.now() > 1500; i += HEDGE_SIZE) {
       const batch = fallbacks.slice(i, i + HEDGE_SIZE).filter((id) => !tried.includes(id));
       if (!batch.length) continue;
       batch.forEach((id) => tried.push(id));
