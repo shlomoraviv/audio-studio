@@ -1254,6 +1254,7 @@ function initAssistant() {
   paintAiStatus();
   paintChat();
   if (ai.key) {
+    closeKeySetup();
     refreshModels();
   } else {
     openKeySetup(false);
