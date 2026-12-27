@@ -909,13 +909,13 @@ function textOf(node) {
 
 function parseViewCount(text) {
   const raw = cleanText(text).replace(/,/g, '');
-  const m = raw.match(/(\d+(?:\.\d+)?)\s*([KMB])?/i);
+  const m = raw.match(/(\d+(?:\.\d+)?)\s*(אלף|אלפים|מיליון|מיליארד|K|M|B)?/i);
   if (!m) return 0;
   let n = Number(m[1]);
   const suffix = String(m[2] ?? '').toUpperCase();
-  if (suffix === 'K') n *= 1e3;
-  else if (suffix === 'M') n *= 1e6;
-  else if (suffix === 'B') n *= 1e9;
+  if (suffix === 'K' || suffix === 'אלף' || suffix === 'אלפים') n *= 1e3;
+  else if (suffix === 'M' || suffix === 'מיליון') n *= 1e6;
+  else if (suffix === 'B' || suffix === 'מיליארד') n *= 1e9;
   return Math.round(n);
 }
 
@@ -1006,6 +1006,11 @@ function videoFromLockup(lv) {
         !/^\d+(?::\d+){1,2}$/.test(t) &&
         t.length < 80,
     ) || '';
+  const allBadgeText = [...pictureTexts, ...texts].join(' ');
+  const badges = [...pictureTexts, ...texts]
+    .filter((t) => /מאומת|verified|official|אמנותי|art track/i.test(t))
+    .slice(0, 3)
+    .join(', ');
   return {
     video_id: id,
     title,
@@ -1017,8 +1022,8 @@ function videoFromLockup(lv) {
     duration_text: durationText,
     published,
     live: pictureTexts.some((t) => /LIVE|בשידור/i.test(t)),
-    badges: '',
-    verified: false,
+    badges,
+    verified: /מאומת|verified/i.test(allBadgeText),
   };
 }
 
@@ -1133,6 +1138,11 @@ async function htmlSearch(query) {
 
 async function searchYouTube(query, limit, sort) {
   const clean = cleanText(query).slice(0, 200);
+  const cacheKey = `search:${sort}:${clean}`;
+  const cached = memoGet(cacheKey);
+  if (cached && Array.isArray(cached.items)) {
+    return { ...cached, count: Math.min(limit, cached.items.length), items: cached.items.slice(0, limit) };
+  }
   let items = [];
   try {
     items = await innertubeSearch(clean, sort);
@@ -1147,10 +1157,11 @@ async function searchYouTube(query, limit, sort) {
     }
   }
   if (sort === 'views') items = items.slice().sort((a, b) => (b.views || 0) - (a.views || 0));
-  items = items.slice(0, limit);
   if (!items.length) {
     return { ok: false, error: 'לא נמצאו תוצאות ביוטיוב לחיפוש הזה.', query: clean, count: 0, items: [] };
   }
+  memoSet(cacheKey, { ok: true, query: clean, items }, 5 * 60 * 1000);
+  items = items.slice(0, limit);
   return { ok: true, query: clean, count: items.length, items };
 }
 

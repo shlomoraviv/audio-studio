@@ -1,29 +1,67 @@
 /**
  * עוזר AI — פרוקסי ל-Gemini API דרך ה-Worker.
  *
- * האתר הסטטי (GitHub Pages) לא יכול לקרוא ישירות ל-generativelanguage.googleapis.com:
+ * האתר הסטטי לא יכול לקרוא ישירות ל-generativelanguage.googleapis.com:
  * הדומיין הזה עלול להיחסם מאחורי סינון, וגם אין CORS מהדומיין של האתר. לכן
  * הבקשה עוברת כאן. המפתח של המשתמש מגיע בכותרת x-ai-key, נשלח הלאה ל-Google
  * ואינו נשמר או נרשם בשום מקום.
  *
- * עמידות בעומסים: כשגוגל מחזירה 503 ("high demand") או 429, Worker מנסה שוב
- * אוטומטית עם השהיה קצרה, ואם המודל הנבחר עדיין עמוס — עובר אוטומטית למודל
- * זמין אחר (למשל Flash אחר מהרשימה של המפתח עצמו) ומחזיר ללקוח איזה מודל ענה.
+ * עמידות בעומסים: גוגל מחזירה לעיתים 503 ("high demand") למודל ספציפי. Worker
+ * מנסה קודם את המודל שנבחר (עם ניסיון חוזר קצר), ואם הוא לא עונה — מריץ במקביל
+ * חבורה של מודלים חלופיים אמיתיים מתוך רשימת המודלים של המפתח עצמו, ובוחר את
+ * הראשון שעונה. מודלים שכשלו לאחרונה מקבלים קדימות נמוכה לזמן קצר, ורשימת
+ * המודלים נשמרת במטמון קצר כדי לא לפנות ל-Google שוב בכל הודעה.
  */
 import { fromSite } from './audio.js';
 
 const GEMINI = 'https://generativelanguage.googleapis.com/v1beta';
 const MODEL_RE = /^gemini-[a-z0-9][a-z0-9.\-]{0,48}$/i;
 const KEY_RE = /^[A-Za-z0-9_\-]{16,300}$/;
-const MAX_BODY = 400 * 1024;
-const TOTAL_BUDGET_MS = 95000;
-const RETRY_DELAYS = [350, 900, 1700];
+const MAX_BODY = 420 * 1024;
+const TOTAL_BUDGET_MS = 45000;
+const MODEL_TIMEOUT_MS = 30000;
+const PRIMARY_ATTEMPTS = 2;
+const RETRY_DELAYS = [200, 500];
+const HEDGE_SIZE = 4;
+const MAX_FALLBACK_MODELS = 8;
+const MODELS_CACHE_TTL_MS = 10 * 60 * 1000;
+const HEALTH_TTL_MS = 30000;
+
+/**
+ * סדר העדפה: קודם דגמי Flash יציבים ומהירים (3.6, Flash-Lite), אחר כך
+ * Helium, ורק בסוף 3.8 Flash — getId שלעיתים מקבל 503 מתמשך בחינם.
+ */
+const PREFERRED_MODELS = [
+  'gemini-3.6-flash',
+  'gemini-3.5-flash-lite',
+  'gemini-3.1-flash-lite',
+  'gemini-helium',
+  'gemini-3.8-flash',
+  'gemini-3.5-flash',
+  'gemini-2.5-flash',
+];
+
+const CURATED_LABELS = {
+  'gemini-helium': 'Gemini Helium',
+  'gemini-3.6-flash': 'Gemini 3.6 Flash',
+  'gemini-3.5-flash-lite': 'Gemini 3.5 Flash-Lite',
+  'gemini-3.1-flash-lite': 'Gemini 3.1 Flash-Lite',
+  'gemini-3.8-flash': 'Gemini 3.8 Flash',
+  'gemini-3.5-flash': 'Gemini 3.5 Flash',
+  'gemini-3.7-flash': 'Gemini 3.7 Flash',
+  'gemini-2.5-flash': 'Gemini 2.5 Flash',
+  'gemini-4-hydrogen': 'Gemini 4 Hydrogen',
+  'gemini-4-neon': 'Gemini 4 Neon',
+  'gemini-4-carbon': 'Gemini 4 Carbon',
+};
 
 const CORS = {
   'access-control-allow-origin': '*',
   'access-control-allow-headers': 'content-type, x-ai-key',
   'access-control-allow-methods': 'GET, POST, OPTIONS, HEAD',
 };
+
+/* ------------------------------------------------------------------ עזר */
 
 function json(value, status = 200, extra = {}) {
   return new Response(JSON.stringify(value), {
@@ -52,8 +90,17 @@ function isOverloaded(status, payload) {
   return /UNAVAILABLE|overloaded|high demand|currently experiencing|try again later/i.test(all);
 }
 
+/** מפתח שגוי/לא מורשה — אין טעם לנסות מודלים אחרים. */
+function isAuthFailure(result) {
+  if (!result) return false;
+  if (result.status === 401 || result.status === 403) return true;
+  const err = result.data?.error ?? {};
+  const all = `${err.status ?? ''} ${err.message ?? ''} ${JSON.stringify(err.details ?? '')}`;
+  return /API_KEY_INVALID|API key not valid|API key expired|API_KEY_SERVICE_BLOCKED|PERMISSION_DENIED/i.test(all);
+}
+
 /** הודעה ידידותית בעברית לפי שגיאת Gemini. */
-function friendlyError(status, payload) {
+function friendlyError(status, payload, tried = []) {
   const err = payload?.error ?? {};
   const message = String(err.message ?? '');
   const detail = JSON.stringify(err.details ?? '').slice(0, 400);
@@ -62,10 +109,11 @@ function friendlyError(status, payload) {
     return 'מפתח ה-API אינו תקין או שפג תוקפו. בדוק שהעתקת אותו במלואו מ-Google AI Studio.';
   }
   if (status === 429 || /RESOURCE_EXHAUSTED|quota|rate limit/i.test(all)) {
-    return 'המכסה של המפתח שלך מוצתה כרגע או שיש יותר מדי בקשות בדקה. ניסיתי שוב אוטומטית — נסה שוב בעוד דקה או החלף מודל.';
+    return 'המכסה של המפתח שלך מוצתה כרגע או שיש יותר מדי בקשות בדקה. ניסיתי אוטומטית כמה מודלים — נסה שוב בעוד דקה או בחר מודל אחר.';
   }
   if (isOverloaded(status, payload)) {
-    return 'המודל של Gemini עמוס כרגע (עומס זמני בשרתי גוגל). ניסיתי שוב אוטומטית כמה פעמים וגם מודל חלופי — נסה שוב בעוד רגע או בחר מודל אחר.';
+    const models = tried.length > 1 ? `ניסיתי ${tried.length} מודלים שונים — ` : '';
+    return `כל המודלים של Gemini עמוסים כרגע בשרתי גוגל (עומס זמני, לא בעיה במפתח שלך). ${models}העוזר ינסה שוב אוטומטית בעוד רגע; אפשר גם ללחוץ "נסה שוב".`;
   }
   if (status === 404 || /NOT_FOUND|is not found/i.test(all)) {
     return 'המודל שנבחר אינו זמין למפתח הזה. בחר מודל אחר מהרשימה.';
@@ -77,65 +125,219 @@ function friendlyError(status, payload) {
   return short ? `שגיאה מ-Gemini: ${short}` : `שגיאה מ-Gemini (קוד ${status}).`;
 }
 
-async function geminiFetch(key, path, init = {}, timeoutMs = 60000) {
-  return fetch(`${GEMINI}${path}`, {
-    ...init,
-    headers: {
-      'x-goog-api-key': key,
-      ...(init.headers ?? {}),
+/* --------------------------------------------------- קריאה ל-Gemini */
+
+function fetchSignal(timeoutMs, outer) {
+  const ctrl = new AbortController();
+  const timer = setTimeout(() => ctrl.abort(new Error('timeout')), Math.max(3000, Math.min(timeoutMs, 100000)));
+  let onAbort = null;
+  if (outer) {
+    if (outer.aborted) ctrl.abort();
+    else {
+      onAbort = () => ctrl.abort();
+      outer.addEventListener('abort', onAbort, { once: true });
+    }
+  }
+  return {
+    signal: ctrl.signal,
+    done() {
+      clearTimeout(timer);
+      if (outer && onAbort) outer.removeEventListener('abort', onAbort);
     },
-    signal: AbortSignal.timeout(Math.max(3000, Math.min(timeoutMs, 100000))),
-  });
+  };
 }
 
-/** קורא ל-generateContent עם ניסיונות חוזרים על עומס/תקלה זמנית. */
-async function callGenerate(key, model, payload, { deadline, attempts = 3 } = {}) {
-  let last = { ok: false, status: 0, data: null, network: null, model };
-  for (let attempt = 0; attempt < attempts; attempt += 1) {
+async function geminiFetch(key, path, init = {}, timeoutMs = 60000, outer = null) {
+  const ctl = fetchSignal(timeoutMs, outer);
+  try {
+    return await fetch(`${GEMINI}${path}`, {
+      ...init,
+      headers: {
+        'x-goog-api-key': key,
+        ...(init.headers ?? {}),
+      },
+      signal: ctl.signal,
+    });
+  } finally {
+    ctl.done();
+  }
+}
+
+/** קריאה בודדת ל-generateContent (בלי ניסיונות חוזרים). */
+async function callOnce(key, model, payload, timeoutMs, outer = null) {
+  let res;
+  try {
+    res = await geminiFetch(
+      key,
+      `/models/${encodeURIComponent(model)}:generateContent`,
+      {
+        method: 'POST',
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify(payload),
+      },
+      timeoutMs,
+      outer,
+    );
+  } catch (err) {
+    return { ok: false, status: 0, data: null, network: err, model };
+  }
+  const data = await res.json().catch(() => null);
+  if (res.ok && data) return { ok: true, status: res.status, data, network: null, model };
+  return { ok: false, status: res.status, data, network: null, model };
+}
+
+function isTransientStatus(status) {
+  return status === 0 || status === 500 || status === 502 || status === 503 || status === 504;
+}
+
+/** בריאות מודלים בתוך ה-isolate — מונע לחזור שוב ושוב על מודל שכרגע לא עונה. */
+const modelHealth = new Map(); // model -> { failedAt, bad }
+
+function keyTag(key) {
+  let h = 2166136261;
+  for (let i = 0; i < key.length; i += 1) {
+    h ^= key.charCodeAt(i);
+    h = Math.imul(h, 16777619);
+  }
+  return (h >>> 0).toString(36);
+}
+
+function markModelFailed(model, result) {
+  if (!model) return;
+  const status = result?.status ?? 0;
+  if (status === 0 || isTransientStatus(status) || status === 429 || status === 404) {
+    modelHealth.set(model, { failedAt: Date.now(), bad: status === 404 });
+  }
+}
+
+function markModelOk(model) {
+  if (model) modelHealth.delete(model);
+}
+
+function modelCooling(model, now = Date.now()) {
+  const rec = modelHealth.get(model);
+  if (!rec) return false;
+  const ttl = rec.bad ? 5 * 60 * 1000 : HEALTH_TTL_MS;
+  return now - rec.failedAt < ttl;
+}
+
+/** קריאה ל-generateContent עם ניסיונות חוזרים קצרים על עומס/תקלה זמנית. */
+async function callGenerate(key, model, payload, { deadline, attempts = PRIMARY_ATTEMPTS } = {}) {
+  const tries = modelCooling(model) ? 1 : Math.max(1, attempts);
+  let last = null;
+  for (let attempt = 0; attempt < tries; attempt += 1) {
     if (deadline - Date.now() <= 2500) break;
     if (attempt > 0) {
-      const wait = Math.min(
-        RETRY_DELAYS[Math.min(attempt - 1, RETRY_DELAYS.length - 1)],
-        Math.max(0, deadline - Date.now() - 4000),
-      );
+      const base = RETRY_DELAYS[Math.min(attempt - 1, RETRY_DELAYS.length - 1)];
+      const wait = Math.min(base + Math.floor(Math.random() * 150), Math.max(0, deadline - Date.now() - 3500));
       if (wait > 0) await sleep(wait);
       if (deadline - Date.now() <= 2500) break;
     }
-
-    let res;
-    try {
-      res = await geminiFetch(
-        key,
-        `/models/${encodeURIComponent(model)}:generateContent`,
-        {
-          method: 'POST',
-          headers: { 'content-type': 'application/json' },
-          body: JSON.stringify(payload),
-        },
-        Math.min(60000, deadline - Date.now()),
-      );
-    } catch (err) {
-      last = { ok: false, status: 0, data: null, network: err, model };
-      continue; // בעיית רשת — מנסים שוב
+    last = await callOnce(key, model, payload, Math.min(MODEL_TIMEOUT_MS, deadline - Date.now()));
+    if (last.ok) {
+      markModelOk(model);
+      return last;
     }
-
-    const data = await res.json().catch(() => null);
-    if (res.ok && data) return { ok: true, status: res.status, data, network: null, model };
-    last = { ok: false, status: res.status, data, network: null, model };
-
-    const transient = res.status === 500 || res.status === 502 || res.status === 503 || res.status === 504;
-    if (res.status === 429) {
-      // מגבלת קצב: ניסיון חוזר אחד קצר בלבד (מכסה מלאה לא תיפתר בהמתנה)
-      if (attempt >= 1) return last;
-      continue;
-    }
-    if (!transient) return last;
+    if (isAuthFailure(last)) return last;
+    if (last.status === 404 || last.status === 429) break; // אין טעם לחזור על אותו מודל
+    if (!isTransientStatus(last.status)) break;
   }
-  return last;
+  markModelFailed(model, last);
+  return last || { ok: false, status: 0, data: null, network: new Error('deadline'), model };
+}
+
+function failureRank(result) {
+  if (!result) return -1;
+  if (isOverloaded(result.status, result.data)) return 9;
+  if (result.status === 429) return 7;
+  if (result.status >= 500 || result.status === 0) return 5;
+  if (result.status === 404) return 3;
+  return 1;
+}
+
+/** מרוץ מבוקש בין כמה מודלים: הראשון שעונה בהצלחה מנצח, והשאר מבוטלים. */
+function callHedge(key, models, payload, deadline) {
+  if (!models.length) return Promise.resolve(null);
+  return new Promise((resolve) => {
+    let settled = false;
+    let pending = models.length;
+    const failures = [];
+    const controllers = models.map(() => new AbortController());
+    const finish = (result) => {
+      if (settled) return;
+      settled = true;
+      controllers.forEach((c) => {
+        try {
+          c.abort();
+        } catch {
+          /* ignore */
+        }
+      });
+      resolve(result || null);
+    };
+    models.forEach((model, i) => {
+      const remaining = deadline - Date.now();
+      if (remaining <= 2000) {
+        pending -= 1;
+        if (pending === 0) finish(failures.sort((a, b) => failureRank(b) - failureRank(a))[0] || null);
+        return;
+      }
+      callOnce(key, model, payload, Math.min(MODEL_TIMEOUT_MS, remaining), controllers[i].signal)
+        .then((result) => {
+          if (settled) return;
+          if (result.ok) {
+            markModelOk(model);
+            finish(result);
+            return;
+          }
+          markModelFailed(model, result);
+          failures.push(result);
+          if (isAuthFailure(result)) {
+            finish(result);
+            return;
+          }
+          pending -= 1;
+          if (pending === 0) {
+            finish(failures.sort((a, b) => failureRank(b) - failureRank(a))[0] || result);
+          }
+        })
+        .catch((err) => {
+          if (settled) return;
+          failures.push({ ok: false, status: 0, data: null, network: err, model });
+          pending -= 1;
+          if (pending === 0) {
+            finish(failures.sort((a, b) => failureRank(b) - failureRank(a))[0] || null);
+          }
+        });
+    });
+  });
+}
+
+/* ------------------------------------------------ בחירת מודלים */
+
+function modelLabel(id, fallback) {
+  if (CURATED_LABELS[id]) return CURATED_LABELS[id];
+  if (fallback) return String(fallback).replace(/^models\//, '');
+  const pretty = String(id || '')
+    .replace(/^gemini-/i, 'Gemini ')
+    .replace(/[-_]+/g, ' ')
+    .replace(/\b\w/g, (c) => c.toUpperCase());
+  return pretty || id;
+}
+
+function isUsableModel(id) {
+  const s = String(id || '').toLowerCase();
+  return (
+    MODEL_RE.test(id) &&
+    /^gemini/i.test(s) &&
+    !/embedding|tts|image|imagen|audio|live|native|computer-use|robotics|aqa|nano-banana|veo|learnlm/i.test(s)
+  );
 }
 
 function rankModel(id) {
   const s = String(id || '').toLowerCase();
+  const priority = PREFERRED_MODELS.indexOf(s);
+  if (priority >= 0) return 300 - priority * 10;
   let score = 0;
   const ver = /gemini-(\d+)(?:\.(\d+))?/.exec(s);
   if (ver) score += (Number(ver[1]) + Number(ver[2] || 0) / 10) * 3;
@@ -144,52 +346,76 @@ function rankModel(id) {
   if (/lite/.test(s)) score -= 6;
   if (/preview|experimental|\bexp\b/.test(s)) score -= 4;
   if (/thinking/.test(s)) score += 2;
+  if (/helium/.test(s)) score += 20;
   return score;
 }
 
-/** שולף מהמפתח עצמו מודלים חלופיים זמינים (עד 2) כשהמודל הנבחר עמוס. */
-async function pickFallbackModels(key, primary, deadline) {
-  if (deadline - Date.now() < 8000) return [];
+/** רשימת מודלים אמיתית של המפתח (עם מטמון קצר ב-isolate). */
+const modelsCache = new Map(); // keyTag -> { at, ids }
+
+async function fetchAvailableModels(key, deadline) {
+  const tag = keyTag(key);
+  const now = Date.now();
+  const cached = modelsCache.get(tag);
+  if (cached && now - cached.at < MODELS_CACHE_TTL_MS) return cached.ids;
+  if (deadline - Date.now() < 2500) return null;
   let res;
   try {
-    res = await geminiFetch(key, '/models?pageSize=200', { method: 'GET' }, Math.min(20000, deadline - Date.now()));
+    res = await geminiFetch(key, '/models?pageSize=200', { method: 'GET' }, Math.min(12000, deadline - Date.now()));
   } catch {
-    return [];
+    return null;
   }
   const data = await res.json().catch(() => null);
-  if (!res.ok || !data) return [];
-
-  const ids = (Array.isArray(data.models) ? data.models : [])
-    .filter(
-      (m) =>
-        Array.isArray(m?.supportedGenerationMethods) &&
-        m.supportedGenerationMethods.includes('generateContent'),
-    )
-    .map((m) => String(m.name ?? '').replace(/^models\//, ''))
-    .filter(
-      (id) =>
-        MODEL_RE.test(id) &&
-        /^gemini/i.test(id) &&
-        id !== primary &&
-        !/embedding|tts|image|imagen|audio|live|native|computer-use|robotics|aqa/i.test(id),
-    );
-  const unique = Array.from(new Set(ids));
-  unique.sort((a, b) => rankModel(b) - rankModel(a));
-  const stableFlash = unique.filter(
-    (id) => /flash/i.test(id) && !/lite|preview|experimental|\bexp\b/i.test(id),
+  if (!res.ok || !data || !Array.isArray(data.models)) return null;
+  const ids = Array.from(
+    new Set(
+      data.models
+        .filter(
+          (m) =>
+            Array.isArray(m?.supportedGenerationMethods) &&
+            m.supportedGenerationMethods.includes('generateContent'),
+        )
+        .map((m) => String(m.name ?? '').replace(/^models\//, ''))
+        .filter((id) => isUsableModel(id)),
+    ),
   );
-  return (stableFlash.length ? stableFlash : unique).slice(0, 2);
+  modelsCache.set(tag, { at: Date.now(), ids });
+  return ids;
 }
 
-function errorPayload(status, result, retryable) {
+/** מודלים חלופיים: מהרשימה האמיתית של המפתח, עם עדיפות למודלים בריאים ומוכרים. */
+async function pickFallbackModels(key, primary, deadline) {
+  const available = await fetchAvailableModels(key, deadline);
+  let pool;
+  if (available && available.length) {
+    pool = available.filter((id) => id !== primary && isUsableModel(id));
+  } else {
+    pool = PREFERRED_MODELS.filter((id) => id !== primary);
+  }
+  if (!pool.length) pool = PREFERRED_MODELS.filter((id) => id !== primary);
+  const now = Date.now();
+  return Array.from(new Set(pool))
+    .sort((a, b) => {
+      const ca = modelCooling(a, now) ? 1 : 0;
+      const cb = modelCooling(b, now) ? 1 : 0;
+      if (ca !== cb) return ca - cb;
+      return rankModel(b) - rankModel(a);
+    })
+    .slice(0, MAX_FALLBACK_MODELS);
+}
+
+function errorPayload(status, result, retryable, tried = []) {
   return {
     ok: false,
     status,
-    error: friendlyError(status, result?.data),
-    detail: String(result?.data?.error?.message ?? '').slice(0, 240),
+    error: friendlyError(status, result?.data, tried),
+    detail: String(result?.data?.error?.message ?? result?.network?.message ?? '').slice(0, 240),
     retryable: Boolean(retryable),
+    tried: tried.slice(0, 10),
   };
 }
+
+/* ---------------------------------------------------------- נתיבים */
 
 async function chat(request) {
   const key = apiKeyOf(request);
@@ -229,27 +455,25 @@ async function chat(request) {
   }
 
   const deadline = Date.now() + TOTAL_BUDGET_MS;
-  let result = await callGenerate(key, model, payload, { deadline, attempts: 3 });
+  const tried = [model];
+  let result = await callGenerate(key, model, payload, { deadline, attempts: PRIMARY_ATTEMPTS });
   let usedModel = model;
-  let usedFallback = false;
 
-  const canFallback =
-    !result.ok &&
-    result.status !== 0 &&
-    (result.status === 429 || result.status === 500 || result.status === 502 || result.status === 503 || result.status === 504);
-  if (canFallback) {
-    const fallbacks = await pickFallbackModels(key, model, deadline);
-    for (const candidate of fallbacks) {
-      if (deadline - Date.now() <= 5000) break;
-      const alt = await callGenerate(key, candidate, payload, { deadline, attempts: 2 });
-      if (alt.ok) {
+  if (!result.ok && !isAuthFailure(result)) {
+    markModelFailed(model, result);
+    const fallbacks = (await pickFallbackModels(key, model, deadline)).filter((id) => !tried.includes(id));
+    for (let i = 0; i < fallbacks.length && deadline - Date.now() > 2500; i += HEDGE_SIZE) {
+      const batch = fallbacks.slice(i, i + HEDGE_SIZE).filter((id) => !tried.includes(id));
+      if (!batch.length) continue;
+      batch.forEach((id) => tried.push(id));
+      const alt = await callHedge(key, batch, payload, deadline);
+      if (alt && alt.ok) {
         result = alt;
-        usedModel = candidate;
-        usedFallback = true;
+        usedModel = alt.model;
         break;
       }
-      result = alt; // שומרים את השגיאה האחרונה כדי להציג הודעה מדויקת
-      if (alt.status === 400 || alt.status === 401 || alt.status === 403) break;
+      if (alt) result = alt;
+      if (isAuthFailure(alt)) break;
     }
   }
 
@@ -261,13 +485,14 @@ async function chat(request) {
           error: 'לא הצלחתי להגיע ל-Gemini. בדוק את החיבור ונסה שוב.',
           detail: String(result?.network?.message ?? '').slice(0, 160),
           retryable: true,
+          tried: tried.slice(0, 10),
         },
         504,
       );
     }
     const status = result.status;
     const retryable = isOverloaded(status, result.data) || status === 429 || status >= 500;
-    return json(errorPayload(status, result, retryable), status >= 500 ? 502 : status);
+    return json(errorPayload(status, result, retryable, tried), status >= 500 ? 502 : status);
   }
 
   const data = result.data;
@@ -288,7 +513,8 @@ async function chat(request) {
     ok: true,
     data,
     model: usedModel,
-    ...(usedFallback ? { fallback: true } : {}),
+    ...(usedModel !== model ? { fallback: true } : {}),
+    tried: tried.slice(0, 10),
   });
 }
 
@@ -318,22 +544,31 @@ async function listModels(request) {
     );
   }
 
-  const models = (Array.isArray(data.models) ? data.models : [])
+  const rows = (Array.isArray(data.models) ? data.models : [])
     .filter(
       (m) =>
         Array.isArray(m?.supportedGenerationMethods) &&
         m.supportedGenerationMethods.includes('generateContent'),
     )
-    .map((m) => ({
-      id: String(m.name ?? '').replace(/^models\//, ''),
-      label: String(m.displayName ?? '').replace(/^models\//, ''),
-    }))
-    .filter(
-      (m) =>
-        /^gemini/i.test(m.id) &&
-        !/embedding|tts|image|imagen|audio|live|native|computer-use|robotics|aqa/i.test(m.id),
-    );
-  return json({ ok: true, models });
+    .map((m) => {
+      const id = String(m.name ?? '').replace(/^models\//, '');
+      return {
+        id,
+        label: modelLabel(id, m.displayName),
+      };
+    })
+    .filter((m) => isUsableModel(m.id));
+
+  const seen = new Set();
+  const models = rows.filter((m) => (seen.has(m.id) ? false : (seen.add(m.id), true)));
+  models.sort((a, b) => rankModel(b.id) - rankModel(a.id));
+
+  const tag = keyTag(key);
+  if (models.length) {
+    modelsCache.set(tag, { at: Date.now(), ids: models.map((m) => m.id) });
+  }
+  const out = models.map((m, idx) => ({ ...m, recommended: idx === 0 }));
+  return json({ ok: true, models: out });
 }
 
 export async function handleAi(request, env, url) {
