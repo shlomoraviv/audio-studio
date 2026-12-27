@@ -1139,12 +1139,33 @@ async function approveProposal(id) {
 
 /* ------------------------------------------------------- הפעלה */
 
+/** מתאים את גובה הצ'אט למקום שנשאר במסך (בעיקר במובייל) — כך ששורת הכתיבה תמיד נראית. */
+function fitChatHeight() {
+  const shell = document.querySelector(".chat-shell");
+  if (!shell) return;
+  const narrow = window.matchMedia
+    ? window.matchMedia("(max-width: 700px)").matches
+    : window.innerWidth <= 700;
+  if (!narrow) {
+    shell.style.height = "";
+    return;
+  }
+  const rect = shell.getBoundingClientRect();
+  const height = Math.max(300, Math.floor(window.innerHeight - rect.top - 10));
+  shell.style.height = height + "px";
+}
+
 function initAssistant() {
   const form = $("#chatForm");
   if (!form) return;
 
   ai.key = aiReadStorage(AI_KEY_STORAGE, "") || "";
   ai.model = aiReadStorage(AI_MODEL_STORAGE, "") || "";
+
+  const assistantPanel = $("#tab-assistant");
+  if (assistantPanel && assistantPanel.classList.contains("is-active")) {
+    setTimeout(fitChatHeight, 60);
+  }
 
   const saved = aiLoadJSON(AI_CHAT_STORAGE, null);
   if (saved && typeof saved === "object") {
@@ -1247,8 +1268,18 @@ function initAssistant() {
 
   const tabBtn = $("#tabBtn-assistant");
   if (tabBtn) {
-    tabBtn.addEventListener("click", () => setTimeout(() => scrollChatToBottom(false), 60));
+    tabBtn.addEventListener("click", () => {
+      try { window.scrollTo({ top: 0, behavior: "auto" }); } catch { /* ignore */ }
+      setTimeout(() => {
+        fitChatHeight();
+        scrollChatToBottom(false);
+      }, 60);
+    });
   }
+  window.addEventListener("resize", () => {
+    const panel = $("#tab-assistant");
+    if (panel && panel.classList.contains("is-active")) fitChatHeight();
+  });
 
   paintModelSelect();
   paintAiStatus();
