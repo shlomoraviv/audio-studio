@@ -704,6 +704,7 @@ video { width: 100%; margin-top: 11px; border-radius: 12px; background: #000; ma
 .ai-steps { margin: 0 0 16px; padding-inline-start: 20px; color: var(--text-dim); font-size: .83rem; line-height: 1.9; }
 .ai-steps a { color: var(--brand-2); }
 .ai-setup-row { display: flex; align-items: center; gap: 10px; flex-wrap: wrap; }
+.ai-setup-row [hidden] { display: none !important; }
 .ai-test-result { font-size: .8rem; color: var(--text-dim); line-height: 1.5; }
 .ai-test-result.ok { color: var(--ok); }
 .ai-test-result.err { color: var(--danger); }
