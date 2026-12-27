@@ -15,7 +15,7 @@ const SITE_HOST = 'shlomoraviv.github.io';
 
 const CORS = {
   'access-control-allow-origin': '*',
-  'access-control-allow-headers': 'content-type, range',
+  'access-control-allow-headers': 'content-type, range, x-ai-key',
   'access-control-allow-methods': 'GET, POST, OPTIONS, HEAD',
   'access-control-expose-headers':
     'content-length, content-range, content-disposition, accept-ranges',
@@ -106,7 +106,7 @@ function json(value, status = 200, extra = {}) {
 }
 
 /** האם הבקשה הגיעה מהאתר שלנו (או מפיתוח מקומי). */
-function fromSite(request) {
+export function fromSite(request) {
   const origin = request.headers.get('origin') ?? '';
   const referer = request.headers.get('referer') ?? '';
   return (
@@ -882,6 +882,271 @@ async function diagnostics(env) {
   });
 }
 
+/* -------------------------------------------------------- חיפוש ביוטיוב */
+
+const VIDEO_ID_RE = /^[\w-]{11}$/;
+
+function cleanText(value) {
+  return String(value ?? '').replace(/\s+/g, ' ').trim();
+}
+
+/** טקסט מתוך אובייקט InnerTube: simpleText / runs / content. */
+function textOf(node) {
+  if (!node) return '';
+  if (typeof node === 'string') return node;
+  if (typeof node.simpleText === 'string') return node.simpleText;
+  if (Array.isArray(node.runs)) return node.runs.map((r) => String(r?.text ?? '')).join('');
+  if (typeof node.content === 'string') return node.content;
+  return '';
+}
+
+function parseViewCount(text) {
+  const raw = cleanText(text).replace(/,/g, '');
+  const m = raw.match(/(\d+(?:\.\d+)?)\s*([KMB])?/i);
+  if (!m) return 0;
+  let n = Number(m[1]);
+  const suffix = String(m[2] ?? '').toUpperCase();
+  if (suffix === 'K') n *= 1e3;
+  else if (suffix === 'M') n *= 1e6;
+  else if (suffix === 'B') n *= 1e9;
+  return Math.round(n);
+}
+
+function parseDuration(text) {
+  const raw = cleanText(text);
+  if (!/^\d+(?::\d+){1,2}$/.test(raw)) return 0;
+  return raw.split(':').reduce((acc, part) => acc * 60 + Number(part), 0);
+}
+
+/** תוצאת חיפוש קלאסית (videoRenderer). */
+function videoFromRenderer(vr) {
+  const id = String(vr?.videoId ?? '');
+  if (!VIDEO_ID_RE.test(id)) return null;
+  const ownerText = textOf(vr?.ownerText) || textOf(vr?.longBylineText) || textOf(vr?.shortBylineText);
+  const ownerRuns = vr?.ownerText?.runs || vr?.longBylineText?.runs || [];
+  const channelId = ownerRuns?.[0]?.navigationEndpoint?.browseEndpoint?.browseId || '';
+  const badges = [];
+  for (const badge of vr?.ownerBadges || []) {
+    const meta = badge?.metadataBadgeRenderer || {};
+    const label = cleanText(meta.tooltip || meta.label || meta.style || '');
+    if (label) badges.push(label);
+  }
+  const viewsText = cleanText(textOf(vr?.viewCountText) || textOf(vr?.shortViewCountText));
+  // האורך יכול להיות ב-lengthText או בתווית שעל התמונה (thumbnailOverlayTimeStatusRenderer)
+  const overlayTime = (vr?.thumbnailOverlays || [])
+    .map((o) => textOf(o?.thumbnailOverlayTimeStatusRenderer?.text))
+    .map(cleanText)
+    .find((t) => /^\d+(?::\d+){1,2}$/.test(t) && !/^0?:?0?$/.test(t));
+  const lengthText = cleanText(textOf(vr?.lengthText)) || overlayTime || '';
+  const live = /LIVE|בשידור|שידור חי/i.test(JSON.stringify(vr?.badges || vr?.thumbnailOverlays || []));
+  return {
+    video_id: id,
+    title: cleanText(textOf(vr?.title)),
+    channel: cleanText(ownerText),
+    channel_id: channelId,
+    views: parseViewCount(viewsText),
+    views_text: viewsText,
+    duration: parseDuration(lengthText),
+    duration_text: lengthText,
+    published: cleanText(textOf(vr?.publishedTimeText)),
+    live,
+    badges: badges.slice(0, 3).join(', '),
+    verified: /VERIFIED|CHECK/i.test(JSON.stringify(vr?.ownerBadges || [])),
+  };
+}
+
+/** איסוף כל מחרוזות הטקסט בעץ (לתבנית lockupViewModel החדשה של יוטיוב). */
+function allTexts(node, out = [], depth = 0) {
+  if (!node || typeof node !== 'object' || depth > 14 || out.length > 90) return out;
+  if (typeof node.content === 'string' && node.content.trim()) out.push(node.content);
+  else if (typeof node.simpleText === 'string' && node.simpleText.trim()) out.push(node.simpleText);
+  else if (Array.isArray(node.runs)) {
+    const joined = node.runs.map((r) => String(r?.text ?? '')).join('').trim();
+    if (joined) out.push(joined);
+  }
+  if (Array.isArray(node)) {
+    for (const item of node) allTexts(item, out, depth + 1);
+  } else {
+    for (const key of Object.keys(node)) {
+      const value = node[key];
+      if (value && typeof value === 'object') allTexts(value, out, depth + 1);
+    }
+  }
+  return out;
+}
+
+/** תוצאת חיפוש מתבנית lockupViewModel (הממשק החדש של יוטיוב). */
+function videoFromLockup(lv) {
+  const id = String(lv?.contentId ?? '');
+  if (!VIDEO_ID_RE.test(id)) return null;
+  if (/PLAYLIST/i.test(String(lv?.contentType ?? ''))) return null;
+  const meta = lv?.metadata?.lockupMetadataViewModel?.metadata ?? lv?.metadata ?? {};
+  const titleNode = lv?.metadata?.lockupMetadataViewModel?.title ?? lv?.metadata?.title;
+  const texts = allTexts(meta).map(cleanText).filter(Boolean);
+  const pictureTexts = allTexts(lv?.contentImage?.thumbnailViewModel?.overlays ?? lv?.contentImage ?? {})
+    .map(cleanText)
+    .filter(Boolean);
+  const title = cleanText(textOf(titleNode));
+  const viewsText = texts.find((t) => /צפיות|צפייה|views|watched/i.test(t)) || '';
+  const published = texts.find((t) => /לפני|ago|Premiered|Uploade|שידור/i.test(t)) || '';
+  const durationText = pictureTexts.find((t) => /^\d+(?::\d+){1,2}$/.test(t)) || '';
+  const channel =
+    texts.find(
+      (t) =>
+        t !== viewsText &&
+        t !== published &&
+        t !== title &&
+        !/^\d+(?::\d+){1,2}$/.test(t) &&
+        t.length < 80,
+    ) || '';
+  return {
+    video_id: id,
+    title,
+    channel,
+    channel_id: '',
+    views: parseViewCount(viewsText),
+    views_text: viewsText,
+    duration: parseDuration(durationText),
+    duration_text: durationText,
+    published,
+    live: pictureTexts.some((t) => /LIVE|בשידור/i.test(t)),
+    badges: '',
+    verified: false,
+  };
+}
+
+/** סורק את עץ התשובה ואוסף תוצאות וידאו לפי הסדר שבו הן מופיעות. */
+function extractVideos(data, limit) {
+  const items = [];
+  const seen = new Set();
+  const add = (video) => {
+    if (!video || !video.title || !VIDEO_ID_RE.test(video.video_id)) return;
+    if (seen.has(video.video_id)) return;
+    seen.add(video.video_id);
+    items.push({ ...video, url: `https://www.youtube.com/watch?v=${video.video_id}` });
+  };
+  const visit = (node, depth) => {
+    if (!node || typeof node !== 'object' || depth > 40 || items.length >= limit) return;
+    if (Array.isArray(node)) {
+      for (const entry of node) {
+        visit(entry, depth + 1);
+        if (items.length >= limit) return;
+      }
+      return;
+    }
+    if (node.videoRenderer) {
+      add(videoFromRenderer(node.videoRenderer));
+      return;
+    }
+    if (node.lockupViewModel) {
+      add(videoFromLockup(node.lockupViewModel));
+      return;
+    }
+    for (const key of Object.keys(node)) {
+      const value = node[key];
+      if (value && typeof value === 'object') visit(value, depth + 1);
+      if (items.length >= limit) return;
+    }
+  };
+  visit(data, 0);
+  return items;
+}
+
+async function innertubeSearch(query, sort) {
+  const body = {
+    context: {
+      client: { clientName: 'WEB', clientVersion: '2.20251201.00.00', hl: 'he', gl: 'IL' },
+    },
+    query,
+  };
+  // מסנן של יוטיוב: מיון לפי מספר צפיות (וידאו)
+  if (sort === 'views') body.params = 'CAMSAhAB';
+  const res = await fetch(`https://www.youtube.com/youtubei/v1/search?key=${INNERTUBE_KEY}&prettyPrint=false`, {
+    method: 'POST',
+    headers: {
+      'content-type': 'application/json',
+      'user-agent': UA,
+      'accept-language': 'he-IL,he;q=0.9',
+    },
+    body: JSON.stringify(body),
+    signal: AbortSignal.timeout(9000),
+  });
+  if (!res.ok) return [];
+  if (!(res.headers.get('content-type') ?? '').includes('json')) return [];
+  const data = await res.json().catch(() => null);
+  return data ? extractVideos(data, 30) : [];
+}
+
+/** חילוץ JSON מתוך דף התוצאות של יוטיוב (גיבוי אם InnerTube לא מחזיר כלום). */
+function jsonAfter(html, marker) {
+  const start = html.indexOf(marker);
+  if (start < 0) return null;
+  const from = html.indexOf('{', start);
+  if (from < 0) return null;
+  let depth = 0;
+  let inString = false;
+  let escaped = false;
+  for (let i = from; i < html.length; i += 1) {
+    const ch = html[i];
+    if (inString) {
+      if (escaped) escaped = false;
+      else if (ch === '\\') escaped = true;
+      else if (ch === '"') inString = false;
+    } else if (ch === '"') {
+      inString = true;
+    } else if (ch === '{') {
+      depth += 1;
+    } else if (ch === '}') {
+      depth -= 1;
+      if (depth === 0) {
+        try {
+          return JSON.parse(html.slice(from, i + 1));
+        } catch {
+          return null;
+        }
+      }
+    }
+  }
+  return null;
+}
+
+async function htmlSearch(query) {
+  const res = await fetch(
+    `https://www.youtube.com/results?search_query=${encodeURIComponent(query)}&hl=he&gl=IL`,
+    {
+      headers: { 'user-agent': UA, 'accept-language': 'he-IL,he;q=0.9' },
+      signal: AbortSignal.timeout(9000),
+    },
+  );
+  if (!res.ok) return [];
+  const html = await res.text();
+  const data = jsonAfter(html, 'ytInitialData');
+  return data ? extractVideos(data, 30) : [];
+}
+
+async function searchYouTube(query, limit, sort) {
+  const clean = cleanText(query).slice(0, 200);
+  let items = [];
+  try {
+    items = await innertubeSearch(clean, sort);
+  } catch {
+    items = [];
+  }
+  if (!items.length) {
+    try {
+      items = await htmlSearch(clean);
+    } catch {
+      items = [];
+    }
+  }
+  if (sort === 'views') items = items.slice().sort((a, b) => (b.views || 0) - (a.views || 0));
+  items = items.slice(0, limit);
+  if (!items.length) {
+    return { ok: false, error: 'לא נמצאו תוצאות ביוטיוב לחיפוש הזה.', query: clean, count: 0, items: [] };
+  }
+  return { ok: true, query: clean, count: items.length, items };
+}
+
 /* -------------------------------------------------------- ניתוב ראשי */
 
 export async function handleAudio(request, env, url) {
@@ -925,6 +1190,15 @@ export async function handleAudio(request, env, url) {
     }
 
     if (!fromSite(request)) return json({ ok: false, error: 'גישה נדחתה' }, 403);
+
+    if (url.pathname === '/audio/search') {
+      const query = String(url.searchParams.get('q') ?? url.searchParams.get('query') ?? '').trim();
+      if (!query) return json({ ok: false, error: 'חסרה שאילתת חיפוש' }, 400);
+      const limit = Math.min(30, Math.max(1, Number(url.searchParams.get('limit')) || 20));
+      const sort = url.searchParams.get('sort') === 'views' ? 'views' : 'relevance';
+      const result = await searchYouTube(query, limit, sort);
+      return json(result, result.ok ? 200 : 400);
+    }
 
     if (url.pathname === '/audio/jobs' && request.method === 'POST') {
       return createJob(env, request, url);

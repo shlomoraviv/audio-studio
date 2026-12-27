@@ -7,7 +7,7 @@
 <meta name="description" content="מרכז המדיה — אתר חי להורדת שמע או ווידאו באיכות גבוהה, עם סוכן הורדה בענן של GitHub. בלי התקנות ובלי שרת על המחשב.">
 <meta name="theme-color" content="#08080f">
 <meta name="color-scheme" content="dark light">
-<link rel="stylesheet" href="styles.css?v=2">
+<link rel="stylesheet" href="styles.css?v=3">
 <link rel="icon" href="data:image/svg+xml,<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 100 100'><text y='.9em' font-size='90'>🎵</text></svg>">
 <script>
   /* בחירת מצב התצוגה לפני הציור הראשון — כדי שלא יהבהב */
@@ -42,6 +42,7 @@
   <nav class="topnav" role="tablist" aria-label="ניווט ראשי">
     <button class="tab is-active" id="tabBtn-download" role="tab" aria-selected="true" aria-controls="tab-download" data-tab="download" type="button">הורדה</button>
     <button class="tab" id="tabBtn-library" role="tab" aria-selected="false" aria-controls="tab-library" data-tab="library" type="button">הספרייה</button>
+    <button class="tab" id="tabBtn-assistant" role="tab" aria-selected="false" aria-controls="tab-assistant" data-tab="assistant" type="button">✨ עוזר AI</button>
     <button class="tab" id="tabBtn-diagnostics" role="tab" aria-selected="false" aria-controls="tab-diagnostics" data-tab="diagnostics" type="button">אבחון רשת</button>
   </nav>
 
@@ -141,6 +142,56 @@
     <div id="library" class="library"></div>
   </section>
 
+  <!-- ==================== לשונית עוזר AI ==================== -->
+  <section id="tab-assistant" class="tab-panel" role="tabpanel" aria-labelledby="tabBtn-assistant">
+    <div class="ai-head">
+      <div>
+        <h3>העוזר החכם<span class="dot">.</span></h3>
+        <p>כתוב לו מה להוריד בשפה חופשית — הוא מחפש ביוטיוב, בוחר, ומציג לך הצעה לאישור.</p>
+      </div>
+      <div class="ai-modelbar">
+        <span class="ai-status" id="aiStatus"></span>
+        <button class="ghost-btn small" id="aiKeyBtn" type="button">🔑 מפתח API</button>
+        <button class="ghost-btn small" id="aiNewChat" type="button">שיחה חדשה</button>
+      </div>
+    </div>
+
+    <div class="ai-setup" id="aiSetup">
+      <h4>חבר את העוזר למפתח Google AI Studio שלך</h4>
+      <p>העוזר עובד עם מפתח <strong>Gemini API</strong> מ-Google AI Studio. המפתח נשמר רק בדפדפן שלך (localStorage), נשלח רק לשרת הממסר של האתר שמעביר אותו ל-Google ואינו נשמר בשום מקום אחר.</p>
+      <ol class="ai-steps">
+        <li>נכנסים ל-<a href="https://aistudio.google.com/apikey" target="_blank" rel="noopener">aistudio.google.com/apikey</a> (אם הקישור חסום — אפשר להשיג מפתח ממכשיר אחר).</li>
+        <li>מתחברים עם חשבון Google ולוחצים <strong>Create API key</strong>.</li>
+        <li>מעתיקים את המפתח (מתחיל ב-<code>AIza...</code>) ומדביקים כאן.</li>
+      </ol>
+      <div class="field">
+        <label for="aiKeyInput">מפתח API</label>
+        <input id="aiKeyInput" type="password" placeholder="AIza..." spellcheck="false" autocapitalize="off" autocomplete="off" dir="ltr">
+      </div>
+      <div class="ai-setup-row">
+        <button class="primary-btn" id="aiSaveKey" type="button">שמור מפתח</button>
+        <button class="ghost-btn" id="aiCancelKey" type="button" hidden>ביטול</button>
+        <span class="ai-test-result" id="aiKeyTest"></span>
+      </div>
+    </div>
+
+    <div class="chat-shell">
+      <div class="ai-model-row" id="aiModelRow" hidden>
+        <label for="aiModelSelect">מודל</label>
+        <select id="aiModelSelect"></select>
+      </div>
+      <div class="chat-messages" id="chatMessages" aria-live="polite"></div>
+      <form class="chat-form" id="chatForm" autocomplete="off">
+        <textarea id="chatInput" rows="1" placeholder='למשל: "תוריד את כל השירים הכי מושמעים של ישי ריבו באודיו"' aria-label="הודעה לעוזר"></textarea>
+        <button class="primary-btn" id="chatSend" type="submit" aria-label="שלח הודעה">
+          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" aria-hidden="true"><path d="M22 2 11 13"/><path d="M22 2 15 22l-4-9-9-4z"/></svg>
+          שלח
+        </button>
+      </form>
+      <p class="ai-footnote">העוזר הוא Gemini של Google עם המפתח שלך. החיפוש וההורדות עצמן מתבצעות בענן של GitHub — ורק אחרי שתאשר את הכרטיס.</p>
+    </div>
+  </section>
+
   <!-- ==================== לשונית אבחון ==================== -->
   <section id="tab-diagnostics" class="tab-panel" role="tabpanel" aria-labelledby="tabBtn-diagnostics">
     <div class="section-head">
@@ -211,6 +262,7 @@
 
 <div id="toasts" class="toasts" aria-live="polite"></div>
 
-<script src="app.js?v=2"></script>
+<script src="app.js?v=3"></script>
+<script src="assistant.js?v=1"></script>
 </body>
 </html>

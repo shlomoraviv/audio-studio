@@ -15,6 +15,7 @@
  * של האתר. הקובץ עצמו מוגש לפי מזהה אקראי (tag) ולכן אינו ניתן לניחוש.
  */
 import { handleAudio } from './audio.js';
+import { handleAi } from './ai.js';
 
 export default {
   async fetch(request, env) {
@@ -24,7 +25,7 @@ export default {
         status: 204,
         headers: {
           'access-control-allow-origin': '*',
-          'access-control-allow-headers': 'content-type, range',
+          'access-control-allow-headers': 'content-type, range, x-ai-key',
           'access-control-allow-methods': 'GET, POST, OPTIONS, HEAD',
         },
       });
@@ -35,6 +36,7 @@ export default {
         what: 'מרכז המדיה — ממסר הורדות בענן',
         routes: [
           '/audio/config',
+          '/audio/search?q=...',
           '/audio/info?v=ID',
           '/audio/thumb?v=ID',
           '/audio/jobs',
@@ -44,12 +46,17 @@ export default {
           '/audio/cancel?id=TAG',
           '/audio/library',
           '/audio/diagnostics',
+          '/ai/chat',
+          '/ai/models',
         ],
         agent: Boolean(env.GITHUB_TOKEN),
       });
     }
     if (url.pathname.startsWith('/audio/') || url.pathname === '/audio') {
       return handleAudio(request, env, url);
+    }
+    if (url.pathname.startsWith('/ai/') || url.pathname === '/ai') {
+      return handleAi(request, env, url);
     }
     return Response.json({ ok: false, error: 'not found' }, { status: 404 });
   },
