@@ -63,11 +63,6 @@ jobs:
       - name: משיכת הקוד
         uses: actions/checkout@v4
 
-      - name: התקנת Python
-        uses: actions/setup-python@v5
-        with:
-          python-version: "3.12"
-
       # כל ההכנות במכה אחת ובמקביל — חוסך כ-15 שניות מהמתנה:
       #   * קונטיינר PO Token נמשך ברקע (docker pull) בזמן ש-apt מתקין את השאר.
       #   * apt אחד מתקין ffmpeg (מיזוג/המרה), cloudflare-warp (כתובת יציאה
@@ -89,9 +84,9 @@ jobs:
           # מעדכנים רק את מאגר Cloudflare (זעיר) ומתקינים בלי חבילות recommended —
           # חוסך עשרות שניות של הורדת חבילות GUI שלא בשימוש.
           sudo apt-get update -qq -o Dir::Etc::sourcelist=/etc/apt/sources.list.d/cloudflare-client.list -o Dir::Etc::sourceparts=- || true
-          if ! sudo apt-get install -y -qq --no-install-recommends ffmpeg cloudflare-warp; then
+          if ! sudo apt-get install -y -qq --no-install-recommends ffmpeg cloudflare-mesh; then
             sudo apt-get update -qq
-            sudo apt-get install -y -qq --no-install-recommends ffmpeg cloudflare-warp
+            sudo apt-get install -y -qq --no-install-recommends ffmpeg cloudflare-mesh
           fi
 
           UV="$(command -v uv 2>/dev/null || true)"
