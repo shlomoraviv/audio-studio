@@ -87,14 +87,27 @@ jobs:
           sudo apt-get install -y -qq --no-install-recommends ffmpeg cloudflare-mesh
           AFTER="$(dpkg-query -W -f='${Package}\n' | sort)"
           comm -13 <(printf '%s\n' "$BEFORE") <(printf '%s\n' "$AFTER") > /tmp/newpkgs.txt
-          while IFS= read -r pkg; do
-            [ -n "$pkg" ] || continue
-            dpkg -L "$pkg" 2>/dev/null || true
-          done < /tmp/newpkgs.txt | sort -u | while IFS= read -r p; do
+          {
+            while IFS= read -r pkg; do
+              [ -n "$pkg" ] || continue
+              dpkg -L "$pkg" 2>/dev/null || true
+            done < /tmp/newpkgs.txt
+            dpkg -L cloudflare-mesh 2>/dev/null || true
+            dpkg -L ffmpeg 2>/dev/null || true
+            command -v ffmpeg || true
+            command -v ffprobe || true
+            command -v warp-cli || true
+            command -v warp-svc || true
+          } | sort -u | while IFS= read -r p; do
             if [ -L "$p" ] || { [ -e "$p" ] && [ ! -d "$p" ]; }; then
               cp -a --parents "$p" "$TOOLS/root" 2>/dev/null || true
+              real="$(readlink -f "$p" 2>/dev/null || true)"
+              if [ -n "$real" ] && [ -f "$real" ]; then
+                cp -a --parents "$real" "$TOOLS/root" 2>/dev/null || true
+              fi
             fi
           done
+          echo "נמצאו בפריסה: $(find "$TOOLS/root" -type f -o -type l | wc -l) קבצים"
 
           UV="$(command -v uv 2>/dev/null || true)"
           if [ -z "$UV" ] && [ -x "$HOME/.local/bin/uv" ]; then UV="$HOME/.local/bin/uv"; fi
@@ -110,8 +123,10 @@ jobs:
             python3 -m venv "$TOOLS/venv"
             "$TOOLS/venv/bin/pip" install --quiet --disable-pip-version-check --progress-bar off yt-dlp bgutil-ytdlp-pot-provider
           fi
-          test -x "$TOOLS/root/usr/bin/ffmpeg" || { echo "❌ ffmpeg snapshot missing"; exit 1; }
-          test -x "$TOOLS/root/usr/bin/warp-cli" || { echo "❌ warp-cli snapshot missing"; exit 1; }
+          find "$TOOLS/root" -maxdepth 5 \( -name 'warp*' -o -name 'ffmpeg' \) -print | head -30
+          test -n "$(find "$TOOLS/root" -type f -name ffmpeg -print -quit)" || { echo "❌ ffmpeg snapshot missing"; exit 1; }
+          test -n "$(find "$TOOLS/root" \( -type f -o -type l \) -name warp-cli -print -quit)" || { echo "❌ warp-cli snapshot missing"; exit 1; }
+          test -n "$(find "$TOOLS/root" \( -type f -o -type l \) -name warp-svc -print -quit)" || { echo "❌ warp-svc snapshot missing"; exit 1; }
           echo "נשמר snapshot: $(du -sh "$TOOLS" | cut -f1)"
 
       - name: הפעלת WARP, PO Token ובדיקת כלים
