@@ -154,7 +154,8 @@ jobs:
             echo "deb [signed-by=/usr/share/keyrings/cloudflare-warp-archive-keyring.gpg] https://pkg.cloudflareclient.com/ $(lsb_release -cs) main" | sudo tee /etc/apt/sources.list.d/cloudflare-client.list >/dev/null
             sudo apt-get update -qq || true
             sudo apt-get install -y -qq --no-install-recommends ffmpeg cloudflare-mesh
-          fi          if [ ! -x "$TOOLS/venv/bin/yt-dlp" ]; then
+          fi
+          if [ ! -x "$TOOLS/venv/bin/yt-dlp" ]; then
             echo "⚠️  סביבת yt-dlp חסרה — מתקין מחדש"
             python3 -m venv "$TOOLS/venv"
             "$TOOLS/venv/bin/pip" install --quiet --disable-pip-version-check --progress-bar off yt-dlp
@@ -254,7 +255,8 @@ jobs:
                   "height": int(data.get("height") or 0),
               }
           else:
-              if err.exists():
+              had_error = err.exists()
+              if had_error:
                   try:
                       e = json.loads(err.read_text(encoding="utf-8"))
                   except Exception:
@@ -282,7 +284,7 @@ jobs:
           if not summary.get("ok") and attempt < max_attempts:
               blob = (summary.get("error") or "") + " " + (summary.get("detail") or "")
               always_retry = (
-                  not err.exists()
+                  not had_error
                   or "מנסים שוב אוטומטית" in blob
                   or "WARP" in blob
                   or "not a bot" in blob.lower()
