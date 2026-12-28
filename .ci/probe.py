@@ -12,7 +12,7 @@ for i, f in enumerate(requested):
 print('WARP:', subprocess.run(['curl','-s','-m','10','-x','socks5h://127.0.0.1:40000','https://www.cloudflare.com/cdn-cgi/trace'], capture_output=True, text=True).stdout.replace('\n',' | '))
 
 def curl(url, rng, timeout=120):
-    cmd = ['curl', '-sS', '--proxy', 'socks5h://127.0.0.1:40000', '-r', rng,
+    cmd = ['curl', '-sS', '-L', '--proxy', 'socks5h://127.0.0.1:40000', '-r', rng,
            '--max-time', str(timeout), '-o', '/dev/null', '-w',
            '%{http_code} %{size_download} %{speed_download}', url]
     t0 = time.time()
