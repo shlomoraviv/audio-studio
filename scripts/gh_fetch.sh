@@ -41,11 +41,11 @@ POT="--extractor-args youtubepot-bgutilhttp:base_url=http://127.0.0.1:4416"
 ROUNDS="${GH_FETCH_ROUNDS:-8}"
 WORKDIR="$(mktemp -d)"
 
-# לקוחות יוטיוב מהירים בלבד. ברירת המחדל (tv) היא הכמעט־יחידה שעובדת,
-# ולכן היא מנסה פעמיים בכל סבב (לפעמים הכתובת נוצרת מחדש), ואחריה
-# לקוחות מהירים שגם כשהם נכשלים נכשלים בשנייה. לקוחות כמו web_safari,
-# tv_simply ו-mweb הוסרו: הם ממתינים דקות ל-PO Token ואז נכשלים תמיד.
-CLIENTS=("" "" "android_vr" "ios")
+# לקוחות יוטיוב: web עם PO Token הוא המסלול הראשון (הוא היחיד שמקבל
+# לפעמים זרמים כשה-IP לא חסום), ואחריו ברירת המחדל. כשהחסימה היא לפי IP
+# ("Sign in to confirm you're not a bot") מפסיקים מיד ועוברים לכתובת חדשה
+# במקום לבזבז ניסיונות על לקוחות נוספים מאותו IP.
+CLIENTS=("web" "")
 
 mkdir -p "$OUTDIR"
 
@@ -94,27 +94,51 @@ rotate() {
   fi
   local before after attempt i
   before="$(proxy_ip)"
-  for attempt in 1 2; do
-    warp-cli --accept-tos disconnect >/dev/null 2>&1 || true
-    warp-cli --accept-tos registration delete >/dev/null 2>&1 || true
-    sleep 0.4
-    warp-cli --accept-tos registration new >/dev/null 2>&1 || true
-    warp-cli --accept-tos mode proxy >/dev/null 2>&1 || true
-    warp-cli --accept-tos proxy port 40000 >/dev/null 2>&1 || true
+  # מסלול מהיר: rotate-keys מחליף את מפתח ה-WireGuard ומקבל כתובת יציאה
+  # חדשה תוך שניות, בלי למחוק את הרישום ובלי להפיל את השירות.
+  for attempt in 1 2 3; do
+    warp-cli --accept-tos tunnel rotate-keys >/dev/null 2>&1 || true
     warp-cli --accept-tos connect >/dev/null 2>&1 || true
     after=""
-    for i in $(seq 1 8); do
-      sleep 1
+    for i in $(seq 1 12); do
+      sleep 0.4
       after="$(proxy_ip)"
-      if [ -n "$after" ]; then break; fi
+      if [ -n "$after" ] && [ "$after" != "$before" ]; then
+        echo "🔁 WARP: ${before:-?} → $after"
+        return 0
+      fi
     done
-    if [ -n "$after" ] && [ "$after" != "$before" ]; then
-      echo "🔁 WARP: ${before:-?} → $after"
-      return 0
-    fi
-    echo "⚠️  WARP עדיין על ${after:-?} — מנסה רישום חדש…"
   done
-  echo "🔁 WARP: ${after:-לא זמין}"
+  # גיבוי: התחברות מחדש קצרה (ללא מחיקת רישום).
+  for attempt in 1 2; do
+    warp-cli --accept-tos disconnect >/dev/null 2>&1 || true
+    sleep 0.2
+    warp-cli --accept-tos connect >/dev/null 2>&1 || true
+    after=""
+    for i in $(seq 1 10); do
+      sleep 0.4
+      after="$(proxy_ip)"
+      if [ -n "$after" ] && [ "$after" != "$before" ]; then
+        echo "🔁 WARP: ${before:-?} → $after"
+        return 0
+      fi
+    done
+  done
+  # מוצא אחרון: רישום חדש לגמרי.
+  warp-cli --accept-tos disconnect >/dev/null 2>&1 || true
+  warp-cli --accept-tos registration delete >/dev/null 2>&1 || true
+  sleep 0.3
+  warp-cli --accept-tos registration new >/dev/null 2>&1 || true
+  warp-cli --accept-tos mode proxy >/dev/null 2>&1 || true
+  warp-cli --accept-tos proxy port 40000 >/dev/null 2>&1 || true
+  warp-cli --accept-tos connect >/dev/null 2>&1 || true
+  after=""
+  for i in $(seq 1 12); do
+    sleep 0.5
+    after="$(proxy_ip)"
+    if [ -n "$after" ]; then break; fi
+  done
+  echo "🔁 WARP: ${before:-?} → ${after:-לא זמין}"
 }
 
 # קוקיז: הפתרון התקני של יט-דל כשהבקשה מגיעה מכתובת IP של שרת
@@ -219,6 +243,10 @@ for ROUND in $(seq 1 "$ROUNDS"); do
       echo "  ⚠️  הניסיון $ATTEMPT_N נכשל:"
       echo "$LAST_ERR" | sed 's/^/       /'
       rm -f "$LOG"
+      if printf '%s' "$LAST_ERR" | grep -qiE 'not a bot|LOGIN_REQUIRED|Sign in to confirm'; then
+        echo "  🔁 יוטיוב חסמה את ה-IP — מחליף כתובת WARP מיד"
+        break
+      fi
       continue
     fi
 
