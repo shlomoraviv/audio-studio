@@ -63,31 +63,38 @@ jobs:
       - name: משיכת הקוד
         uses: actions/checkout@v4
 
-      # כל ההכנות במכה אחת ובמקביל — חוסך כ-15 שניות מהמתנה:
-      #   * קונטיינר PO Token נמשך ברקע (docker pull) בזמן ש-apt מתקין את השאר.
-      #   * apt אחד מתקין ffmpeg (מיזוג/המרה), cloudflare-warp (כתובת יציאה
-      #     נקייה) ואת yt-dlp עצמו דרך uv (מהיר בכמה שניות).
-      #   * WARP עולה אחרי ההתקנה, ושרת ה-PO Token ממתין לו.
-      - name: הכנת הסוכן, PO Token ו-WARP
+      # הכלים (ffmpeg, warp-cli/warp-svc, yt-dlp) נשמרים במטמון בין ריצות.
+      # בפעם הראשונה מתקינים אותם ולוקחים snapshot של הקבצים; בריצות הבאות
+      # רק משחזרים אותם — בלי apt ובלי הורדות, חוסך ~20 שניות בכל הורדה.
+      - name: שחזור כלים מהמטמון
+        id: tools
+        uses: actions/cache@v4
+        with:
+          path: ~/.audio-tools
+          key: audio-tools-v1-${{ runner.os }}-${{ runner.arch }}
+
+      - name: התקנת כלים (רק כשהמטמון ריק)
+        if: steps.tools.outputs.cache-hit != 'true'
         run: |
           set -euo pipefail
+          TOOLS="$HOME/.audio-tools"
+          mkdir -p "$TOOLS/root"
 
-          (
-            docker pull -q brainicism/bgutil-ytdlp-pot-provider:latest
-            docker rm -f bgutil >/dev/null 2>&1 || true
-            docker run -d --name bgutil -p 4416:4416 brainicism/bgutil-ytdlp-pot-provider:latest
-          ) > /tmp/pot.log 2>&1 &
-          POT_JOB=$!
-
-          curl -fsSL https://pkg.cloudflareclient.com/pubkey.gpg | sudo gpg --yes --dearmor -o /usr/share/keyrings/cloudflare-warp-archive-keyring.gpg || true
+          curl -fsSL https://pkg.cloudflareclient.com/pubkey.gpg | sudo gpg --yes --dearmor -o /usr/share/keyrings/cloudflare-warp-archive-keyring.gpg
           echo "deb [signed-by=/usr/share/keyrings/cloudflare-warp-archive-keyring.gpg] https://pkg.cloudflareclient.com/ $(lsb_release -cs) main" | sudo tee /etc/apt/sources.list.d/cloudflare-client.list >/dev/null
-          # מעדכנים רק את מאגר Cloudflare (זעיר) ומתקינים בלי חבילות recommended —
-          # חוסך עשרות שניות של הורדת חבילות GUI שלא בשימוש.
-          sudo apt-get update -qq -o Dir::Etc::sourcelist=/etc/apt/sources.list.d/cloudflare-client.list -o Dir::Etc::sourceparts=- || true
-          if ! sudo apt-get install -y -qq --no-install-recommends ffmpeg cloudflare-mesh; then
-            sudo apt-get update -qq
-            sudo apt-get install -y -qq --no-install-recommends ffmpeg cloudflare-mesh
-          fi
+          sudo apt-get update -qq
+          BEFORE="$(dpkg-query -W -f='${Package}\n' | sort)"
+          sudo apt-get install -y -qq --no-install-recommends ffmpeg cloudflare-mesh
+          AFTER="$(dpkg-query -W -f='${Package}\n' | sort)"
+          comm -13 <(printf '%s\n' "$BEFORE") <(printf '%s\n' "$AFTER") > /tmp/newpkgs.txt
+          while IFS= read -r pkg; do
+            [ -n "$pkg" ] || continue
+            dpkg -L "$pkg" 2>/dev/null || true
+          done < /tmp/newpkgs.txt | sort -u | while IFS= read -r p; do
+            if [ -L "$p" ] || { [ -e "$p" ] && [ ! -d "$p" ]; }; then
+              cp -a --parents "$p" "$TOOLS/root" 2>/dev/null || true
+            fi
+          done
 
           UV="$(command -v uv 2>/dev/null || true)"
           if [ -z "$UV" ] && [ -x "$HOME/.local/bin/uv" ]; then UV="$HOME/.local/bin/uv"; fi
@@ -97,19 +104,44 @@ jobs:
             [ -x "$HOME/.local/bin/uv" ] && UV="$HOME/.local/bin/uv"
           fi
           if [ -n "$UV" ]; then
-            echo "מתקין yt-dlp עם uv (מהיר)"
-            "$UV" venv --quiet .venv
-            "$UV" pip install --quiet --python .venv/bin/python yt-dlp bgutil-ytdlp-pot-provider
-            export PATH="$PWD/.venv/bin:$PATH"
-            echo "$PWD/.venv/bin" >> "$GITHUB_PATH"
+            "$UV" venv --quiet "$TOOLS/venv"
+            "$UV" pip install --quiet --python "$TOOLS/venv/bin/python" yt-dlp bgutil-ytdlp-pot-provider
           else
-            echo "uv לא זמין — מתקין עם pip"
-            python3 -m pip install --quiet --disable-pip-version-check --progress-bar off \
-              yt-dlp bgutil-ytdlp-pot-provider
+            python3 -m venv "$TOOLS/venv"
+            "$TOOLS/venv/bin/pip" install --quiet --disable-pip-version-check --progress-bar off yt-dlp bgutil-ytdlp-pot-provider
           fi
+          test -x "$TOOLS/root/usr/bin/ffmpeg" || { echo "❌ ffmpeg snapshot missing"; exit 1; }
+          test -x "$TOOLS/root/usr/bin/warp-cli" || { echo "❌ warp-cli snapshot missing"; exit 1; }
+          echo "נשמר snapshot: $(du -sh "$TOOLS" | cut -f1)"
+
+      - name: הפעלת WARP, PO Token ובדיקת כלים
+        run: |
+          set -euo pipefail
+          TOOLS="$HOME/.audio-tools"
+          if [ "${{ steps.tools.outputs.cache-hit }}" = "true" ]; then
+            sudo cp -a "$TOOLS/root/." /
+            sudo ldconfig || true
+            sudo systemctl daemon-reload || true
+            sudo systemctl enable warp-svc >/dev/null 2>&1 || true
+          fi
+          sudo systemctl restart warp-svc || true
+
+          export PATH="$TOOLS/venv/bin:$PATH"
+          echo "$TOOLS/venv/bin" >> "$GITHUB_PATH"
           echo "yt-dlp:  $(yt-dlp --version)"
           echo "ffmpeg:  $(ffmpeg -version | head -1)"
 
+          (
+            docker pull -q brainicism/bgutil-ytdlp-pot-provider:latest
+            docker rm -f bgutil >/dev/null 2>&1 || true
+            docker run -d --name bgutil -p 4416:4416 brainicism/bgutil-ytdlp-pot-provider:latest
+          ) > /tmp/pot.log 2>&1 &
+          POT_JOB=$!
+
+          for i in $(seq 1 15); do
+            if warp-cli --accept-tos status >/dev/null 2>&1; then break; fi
+            sleep 1
+          done
           warp-cli --accept-tos registration new || true
           warp-cli --accept-tos mode proxy || true
           warp-cli --accept-tos proxy port 40000 || true
