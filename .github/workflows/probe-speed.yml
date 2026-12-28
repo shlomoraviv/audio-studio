@@ -1,0 +1,55 @@
+name: probe-speed
+
+on:
+  workflow_dispatch:
+
+jobs:
+  probe:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: setup
+        run: |
+          set -uo pipefail
+          (
+            docker pull -q brainicism/bgutil-ytdlp-pot-provider:latest
+            docker rm -f bgutil >/dev/null 2>&1 || true
+            docker run -d --name bgutil -p 4416:4416 brainicism/bgutil-ytdlp-pot-provider:latest
+          ) >/tmp/pot.log 2>&1 &
+          POT_JOB=$!
+          curl -fsSL https://pkg.cloudflareclient.com/pubkey.gpg | sudo gpg --yes --dearmor -o /usr/share/keyrings/cloudflare-warp-archive-keyring.gpg || true
+          echo "deb [signed-by=/usr/share/keyrings/cloudflare-warp-archive-keyring.gpg] https://pkg.cloudflareclient.com/ $(lsb_release -cs) main" | sudo tee /etc/apt/sources.list.d/cloudflare-client.list >/dev/null
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq cloudflare-warp
+          python3 -m pip install --quiet --disable-pip-version-check --progress-bar off -U yt-dlp bgutil-ytdlp-pot-provider
+          echo "yt-dlp: $(yt-dlp --version)"
+          warp-cli --accept-tos registration new || true
+          warp-cli --accept-tos mode proxy || true
+          warp-cli --accept-tos proxy port 40000 || true
+          warp-cli --accept-tos connect || true
+          wait "$POT_JOB" || { echo "pot fail"; tail -20 /tmp/pot.log; exit 1; }
+          for i in $(seq 1 20); do curl -s -m 5 http://127.0.0.1:4416/ping && break; sleep 1; done
+          echo
+          for i in $(seq 1 20); do curl -s -m 8 -x socks5://127.0.0.1:40000 https://www.cloudflare.com/cdn-cgi/trace | grep -qE '^ip=' && break; sleep 1; done
+          curl -s -m 20 -x socks5://127.0.0.1:40000 https://www.cloudflare.com/cdn-cgi/trace | grep -E '^(ip|warp)=' || true
+
+      - name: probe
+        run: |
+          set -uo pipefail
+          export ALL_PROXY=socks5h://127.0.0.1:40000
+          URL='https://www.youtube.com/watch?v=dTmXMUfBddU'
+          echo '--- info ---'
+          yt-dlp --no-warnings --no-playlist --skip-download -J \
+            --proxy socks5://127.0.0.1:40000 \
+            --extractor-args 'youtubepot-bgutilhttp:base_url=http://127.0.0.1:4416' \
+            --js-runtimes node \
+            -f 'bv*[height<=720][ext=mp4]+ba[ext=m4a]/bv*[height<=720]+ba/b[height<=720]' \
+            "$URL" > live.json 2>info.err || { echo yt-dlp info failed; tail -40 info.err; exit 0; }
+          python3 .ci/probe.py
+
+
+      - name: cleanup
+        if: always()
+        run: docker rm -f bgutil >/dev/null 2>&1 || true
