@@ -297,6 +297,10 @@ jobs:
                   retry = True
                   summary["attempt"] = attempt + 1
                   summary["retrying"] = True
+          if not summary.get("ok") and not retry:
+              summary["error"] = str(summary.get("error") or "").replace(
+                  "מנסים שוב אוטומטית במכונה חדשה.", "נסה שוב בעוד רגע."
+              )
           (out / "summary.json").write_text(
               json.dumps(summary, ensure_ascii=False), encoding="utf-8"
           )
