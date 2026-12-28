@@ -79,6 +79,15 @@ jobs:
           path: ~/.audio-tools
           key: audio-tools-v1-${{ runner.os }}-${{ runner.arch }}
 
+      # תמונת ה-Docker של ספק ה-PO Token שוקלת ~150MB. במקום למשוך אותה
+      # מחדש בכל הורדה (13 שניות), שומרים אותה פעם אחת במטמון וטוענים מקומית.
+      - name: שחזור תמונת PO Token מהמטמון
+        id: potcache
+        uses: actions/cache@v4
+        with:
+          path: ~/.cache/bgutil-image.tar
+          key: bgutil-image-v1-${{ runner.os }}-${{ runner.arch }}
+
       - name: התקנת כלים (רק כשהמטמון ריק)
         if: steps.tools.outputs.cache-hit != 'true'
         run: |
@@ -167,12 +176,20 @@ jobs:
           echo "yt-dlp:  $(yt-dlp --version)"
           echo "ffmpeg:  $(ffmpeg -version | head -1)"
 
-          (
-            docker pull -q brainicism/bgutil-ytdlp-pot-provider:latest
-            docker rm -f bgutil >/dev/null 2>&1 || true
-            docker run -d --name bgutil -p 4416:4416 brainicism/bgutil-ytdlp-pot-provider:latest
-          ) > /tmp/pot.log 2>&1 &
-          POT_JOB=$!
+          POT_IMG="brainicism/bgutil-ytdlp-pot-provider:latest"
+          POT_TAR="$HOME/.cache/bgutil-image.tar"
+          if [ -s "$POT_TAR" ]; then
+            echo "טוען תמונת PO Token מהמטמון…"
+            docker load -i "$POT_TAR" >/dev/null 2>&1 || true
+          fi
+          if ! docker image inspect "$POT_IMG" >/dev/null 2>&1; then
+            echo "מושך תמונת PO Token…"
+            docker pull -q "$POT_IMG"
+            mkdir -p "$HOME/.cache"
+            docker save "$POT_IMG" -o "$POT_TAR.tmp" && mv "$POT_TAR.tmp" "$POT_TAR"
+          fi
+          docker rm -f bgutil >/dev/null 2>&1 || true
+          docker run -d --name bgutil -p 4416:4416 "$POT_IMG" >/dev/null || { echo "❌ שרת PO Token נכשל"; exit 1; }
 
           for i in $(seq 1 15); do
             if warp-cli --accept-tos status >/dev/null 2>&1; then break; fi
@@ -182,8 +199,6 @@ jobs:
           warp-cli --accept-tos mode proxy || true
           warp-cli --accept-tos proxy port 40000 || true
           warp-cli --accept-tos connect || true
-
-          wait "$POT_JOB" || { echo "❌ שרת PO Token נכשל"; tail -20 /tmp/pot.log; exit 1; }
           for i in $(seq 1 20); do
             if curl -s -m 5 http://127.0.0.1:4416/ping; then echo " <- pot ready"; break; fi
             sleep 1

@@ -105,7 +105,9 @@ def download_parts(url, total, dest, proxy, label):
                 ok_code = code == '206' or (code == '200' and len(parts) == 1)
                 if p.returncode == 0 and ok_code and size == want and actual == want:
                     return index, want, ''
-                if code in ('401', '403', '429') and attempt == 3:
+                # 401/403/429 = הכתובת או ה-IP חסומים ליוטיוב. בלי לולאת המתנה:
+                # מחזירים מיד למסלול שמחליף כתובת WARP, חוסך שניות בכל סבב.
+                if code in ('401', '403', '429'):
                     return index, 0, last_error
             except Exception as exc:  # noqa: BLE001
                 last_error = str(exc)[:160]
