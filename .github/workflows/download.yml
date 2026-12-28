@@ -79,14 +79,6 @@ jobs:
           path: ~/.audio-tools
           key: audio-tools-v1-${{ runner.os }}-${{ runner.arch }}
 
-      # תמונת ה-Docker של ספק ה-PO Token שוקלת ~150MB. במקום למשוך אותה
-      # מחדש בכל הורדה (13 שניות), שומרים אותה פעם אחת במטמון וטוענים מקומית.
-      - name: שחזור תמונת PO Token מהמטמון
-        id: potcache
-        uses: actions/cache@v4
-        with:
-          path: ~/.cache/bgutil-image.tar
-          key: bgutil-image-v1-${{ runner.os }}-${{ runner.arch }}
 
       - name: התקנת כלים (רק כשהמטמון ריק)
         if: steps.tools.outputs.cache-hit != 'true'
@@ -133,10 +125,10 @@ jobs:
           fi
           if [ -n "$UV" ]; then
             "$UV" venv --quiet "$TOOLS/venv"
-            "$UV" pip install --quiet --python "$TOOLS/venv/bin/python" yt-dlp bgutil-ytdlp-pot-provider
+            "$UV" pip install --quiet --python "$TOOLS/venv/bin/python" yt-dlp
           else
             python3 -m venv "$TOOLS/venv"
-            "$TOOLS/venv/bin/pip" install --quiet --disable-pip-version-check --progress-bar off yt-dlp bgutil-ytdlp-pot-provider
+            "$TOOLS/venv/bin/pip" install --quiet --disable-pip-version-check --progress-bar off yt-dlp
           fi
           find "$TOOLS/root" -maxdepth 5 \( -name 'warp*' -o -name 'ffmpeg' \) -print | head -30
           test -n "$(find "$TOOLS/root" -type f -name ffmpeg -print -quit)" || { echo "❌ ffmpeg snapshot missing"; exit 1; }
@@ -144,7 +136,7 @@ jobs:
           test -n "$(find "$TOOLS/root" \( -type f -o -type l \) -name warp-svc -print -quit)" || { echo "❌ warp-svc snapshot missing"; exit 1; }
           echo "נשמר snapshot: $(du -sh "$TOOLS" | cut -f1)"
 
-      - name: הפעלת WARP, PO Token ובדיקת כלים
+      - name: הפעלת WARP ובדיקת כלים
         run: |
           set -euo pipefail
           TOOLS="$HOME/.audio-tools"
@@ -162,11 +154,10 @@ jobs:
             echo "deb [signed-by=/usr/share/keyrings/cloudflare-warp-archive-keyring.gpg] https://pkg.cloudflareclient.com/ $(lsb_release -cs) main" | sudo tee /etc/apt/sources.list.d/cloudflare-client.list >/dev/null
             sudo apt-get update -qq || true
             sudo apt-get install -y -qq --no-install-recommends ffmpeg cloudflare-mesh
-          fi
-          if [ ! -x "$TOOLS/venv/bin/yt-dlp" ]; then
+          fi          if [ ! -x "$TOOLS/venv/bin/yt-dlp" ]; then
             echo "⚠️  סביבת yt-dlp חסרה — מתקין מחדש"
             python3 -m venv "$TOOLS/venv"
-            "$TOOLS/venv/bin/pip" install --quiet --disable-pip-version-check --progress-bar off yt-dlp bgutil-ytdlp-pot-provider
+            "$TOOLS/venv/bin/pip" install --quiet --disable-pip-version-check --progress-bar off yt-dlp
           fi
 
           sudo systemctl restart warp-svc || true
@@ -176,36 +167,18 @@ jobs:
           echo "yt-dlp:  $(yt-dlp --version)"
           echo "ffmpeg:  $(ffmpeg -version | head -1)"
 
-          POT_IMG="brainicism/bgutil-ytdlp-pot-provider:latest"
-          POT_TAR="$HOME/.cache/bgutil-image.tar"
-          if [ -s "$POT_TAR" ]; then
-            echo "טוען תמונת PO Token מהמטמון…"
-            docker load -i "$POT_TAR" >/dev/null 2>&1 || true
-          fi
-          if ! docker image inspect "$POT_IMG" >/dev/null 2>&1; then
-            echo "מושך תמונת PO Token…"
-            docker pull -q "$POT_IMG"
-            mkdir -p "$HOME/.cache"
-            docker save "$POT_IMG" -o "$POT_TAR.tmp" && mv "$POT_TAR.tmp" "$POT_TAR"
-          fi
-          docker rm -f bgutil >/dev/null 2>&1 || true
-          docker run -d --name bgutil -p 4416:4416 "$POT_IMG" >/dev/null || { echo "❌ שרת PO Token נכשל"; exit 1; }
-
           for i in $(seq 1 15); do
             if warp-cli --accept-tos status >/dev/null 2>&1; then break; fi
-            sleep 1
+            sleep 0.5
           done
           warp-cli --accept-tos registration new || true
           warp-cli --accept-tos mode proxy || true
           warp-cli --accept-tos proxy port 40000 || true
           warp-cli --accept-tos connect || true
+
           for i in $(seq 1 20); do
-            if curl -s -m 5 http://127.0.0.1:4416/ping; then echo " <- pot ready"; break; fi
-            sleep 1
-          done
-          for i in $(seq 1 20); do
-            if curl -s -m 8 -x socks5://127.0.0.1:40000 https://www.cloudflare.com/cdn-cgi/trace | grep -qE "^ip="; then break; fi
-            sleep 1
+            if curl -s -m 5 -x socks5://127.0.0.1:40000 https://www.cloudflare.com/cdn-cgi/trace | grep -qE "^ip="; then break; fi
+            sleep 0.5
           done
           curl -s -m 20 -x socks5://127.0.0.1:40000 https://www.cloudflare.com/cdn-cgi/trace | grep -E "^(ip|warp)=" || true
 
