@@ -38,7 +38,7 @@ esac
 
 PROXY="${GH_FETCH_PROXY:-socks5://127.0.0.1:40000}"
 POT="--extractor-args youtubepot-bgutilhttp:base_url=http://127.0.0.1:4416"
-ROUNDS="${GH_FETCH_ROUNDS:-1}"
+ROUNDS="${GH_FETCH_ROUNDS:-3}"
 WORKDIR="$(mktemp -d)"
 
 # לקוחות יוטיוב: ברירת המחדל עובדת כמעט תמיד מכתובת WARP נקייה. שאר
@@ -90,6 +90,9 @@ if [ "$MODE" = "video" ]; then
   echo "🎬 מזהה הסרטון: $VID · וידאו MP4 עד ${HEIGHT}p"
 else
   echo "🎬 מזהה הסרטון: $VID · שמע $FMT @ ${QUALITY}k"
+fi
+if [ "${GH_TEST_FAIL_FIRST:-0}" = "1" ] && [ "${GH_ATTEMPT:-1}" = "1" ]; then
+  fail "יוטיוב דחתה את כל הניסיונות האוטומטיים (בדיקת אנוש). מנסים שוב אוטומטית במכונה חדשה." "test retry"
 fi
 
 # ---------------------------------------------------------------- WARP

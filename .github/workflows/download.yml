@@ -198,6 +198,9 @@ jobs:
           fi
 
       - name: הורדת המדיה
+        env:
+          GH_TEST_FAIL_FIRST: "1"
+          GH_ATTEMPT: ${{ inputs.attempt || '1' }}
         run: |
           bash scripts/gh_fetch.sh \
             "${{ inputs.url }}" \
