@@ -38,7 +38,7 @@ esac
 
 PROXY="${GH_FETCH_PROXY:-socks5://127.0.0.1:40000}"
 POT="--extractor-args youtubepot-bgutilhttp:base_url=http://127.0.0.1:4416"
-ROUNDS="${GH_FETCH_ROUNDS:-3}"
+ROUNDS="${GH_FETCH_ROUNDS:-1}"
 WORKDIR="$(mktemp -d)"
 
 # לקוחות יוטיוב: ברירת המחדל עובדת כמעט תמיד מכתובת WARP נקייה. שאר
