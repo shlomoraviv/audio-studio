@@ -182,18 +182,9 @@ for ROUND in $(seq 1 "$ROUNDS"); do
     )
 
     if [ "$MODE" = "video" ]; then
-      # וידאו + שמע באותו קובץ MP4, בגובה המבוקש ומטה.
-      ARGS+=(
-        --merge-output-format mp4
-        -f "bv*[height<=${HEIGHT}][ext=mp4]+ba[ext=m4a]/bv*[height<=${HEIGHT}]+ba/b[height<=${HEIGHT}]/b"
-      )
+      SELECTOR="bv*[height<=${HEIGHT}][ext=mp4]+ba[ext=m4a]/bv*[height<=${HEIGHT}]+ba/b[height<=${HEIGHT}]/b"
     else
-      ARGS+=(
-        --extract-audio
-        --audio-format "$FMT"
-        --audio-quality "${QUALITY}K"
-        -f "ba[ext=m4a]/ba/b"
-      )
+      SELECTOR="ba[ext=m4a]/ba/b"
     fi
 
     # הורדה דרך היציאה של WARP — רק אם warp-cli מותקן ורץ
@@ -217,9 +208,49 @@ for ROUND in $(seq 1 "$ROUNDS"); do
     fi
 
     LOG="$(mktemp)"
-    timeout 420 yt-dlp "${ARGS[@]}" "$URL" >"$LOG" 2>&1
+    INFO="$WORKDIR/$VID.info.json"
+
+    # שלב 1: חילוץ מטא-דאטה בלבד (ללא הורדה) — מקבלים את הכתובות החתומות.
+    timeout 120 yt-dlp "${ARGS[@]}" --skip-download -J -f "$SELECTOR" "$URL" >"$INFO" 2>"$LOG"
     RC=$?
-    echo "  סטטוס yt-dlp: $RC"
+    echo "  שלב 1 (מטא-דאטה): $RC"
+    if [ "$RC" -ne 0 ] || [ ! -s "$INFO" ]; then
+      LAST_ERR="$(tail -n 8 "$LOG")"
+      echo "  ⚠️  הניסיון $ATTEMPT_N נכשל:"
+      echo "$LAST_ERR" | sed 's/^/       /'
+      rm -f "$LOG"
+      continue
+    fi
+
+    # שלב 2: הורדה מקבילה במקטעי Range (עוקף את האטת יוטיוב לכל חיבור).
+    timeout 420 python3 scripts/fast_fetch.py "$INFO" "$WORKDIR" "$MODE" "$FMT" "$QUALITY" "$PROXY" >>"$LOG" 2>&1
+    RC=$?
+    echo "  סטטוס הורדה מהירה: $RC"
+
+    # 78 = פורמט לא נתמך במסלול המהיר; 75 = כתובת WARP חסומה (מחליפים בסבב הבא).
+    if [ "$RC" -eq 78 ]; then
+      echo "  ↪ עובר להורדה הרגילה של yt-dlp"
+      FALLBACK_ARGS=("${ARGS[@]}")
+      if [ "$MODE" = "video" ]; then
+        FALLBACK_ARGS+=(--merge-output-format mp4 -f "$SELECTOR")
+      else
+        FALLBACK_ARGS+=(--extract-audio --audio-format "$FMT" --audio-quality "${QUALITY}K" -f "$SELECTOR")
+      fi
+      timeout 420 yt-dlp "${FALLBACK_ARGS[@]}" "$URL" >>"$LOG" 2>&1
+      RC=$?
+      echo "  סטטוס yt-dlp (מסלול רגיל): $RC"
+    fi
+    if [ "$RC" -ne 0 ]; then
+      LAST_ERR="$(tail -n 8 "$LOG")"
+      echo "  ⚠️  הניסיון $ATTEMPT_N נכשל:"
+      echo "$LAST_ERR" | sed 's/^/       /'
+      rm -f "$LOG"
+      if [ "$RC" -eq 75 ]; then
+        echo "  🔁 כתובת היציאה חסומה — עובר לסבב הבא עם WARP חדש"
+        break
+      fi
+      continue
+    fi
 
     # הקובץ המומר לפי הפורמט המבוקש עדיף; אם ההמרה נכשלה עדיין אפשר לקחת
     # את הזרם שהורד.
