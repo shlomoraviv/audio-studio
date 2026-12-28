@@ -216,16 +216,25 @@ function decorateRelease(data) {
 async function runsOf(env) {
   const res = await github(
     env,
-    `/repos/${REPO}/actions/workflows/${WORKFLOW}/runs?event=workflow_dispatch&per_page=30`,
+    `/repos/${REPO}/actions/workflows/${WORKFLOW}/runs?event=workflow_dispatch&per_page=100`,
   );
   if (!res.ok) return [];
   const data = await res.json().catch(() => null);
   return data?.workflow_runs ?? [];
 }
 
+/** הריצה האחרונה של התגית. כשניסיון אוטומטי פותח ריצה חדשה — לוקחים את החדשה. */
 function findRun(runs, tag) {
   const wanted = `audio:${tag}`;
-  return runs.find((run) => run.display_title === wanted || run.name === wanted) || null;
+  const matches = runs.filter((run) => run.display_title === wanted || run.name === wanted);
+  if (!matches.length) return null;
+  matches.sort((a, b) => {
+    const ta = Date.parse(a.created_at || 0) || 0;
+    const tb = Date.parse(b.created_at || 0) || 0;
+    if (tb !== ta) return tb - ta;
+    return (Number(b.id) || 0) - (Number(a.id) || 0);
+  });
+  return matches[0];
 }
 
 /** רשימת הריצות — עם מטמון קצר מאוד (בדיקות מצב מגיעות כל 2.5 שניות). */
@@ -268,17 +277,19 @@ async function runPhase(env, runId) {
 
   let phase;
   if (current.includes('פרסום')) {
-    phase = { percent: 95, phase: 'publishing', message: 'מפרסם את הקובץ — עוד רגע…' };
+    phase = { percent: 90, phase: 'publishing', message: 'מעלה את הקובץ ומפרסם אותו — עוד רגע…' };
   } else if (current.includes('העלאת')) {
     phase = { percent: 88, phase: 'uploading', message: 'הסוכן מעלה את הקובץ…' };
   } else if (current.includes('הורדת המדיה')) {
-    phase = { percent: 62, phase: 'downloading', message: 'הסוכן מוריד את הקובץ מיוטיוב…' };
+    phase = { percent: 48, phase: 'downloading', message: 'הסוכן מוריד את הקובץ מיוטיוב במהירות גבוהה…' };
   } else if (current.includes('PO Token') || current.includes('WARP') || current.includes('הכנת הסוכן') || current.includes('yt-dlp')) {
-    phase = { percent: 20, phase: 'preparing', message: 'הסוכן מכין את הכלים ומתחבר ליוטיוב…' };
+    phase = { percent: 22, phase: 'connecting', message: 'הסוכן מתחבר ליוטיוב — מכין חיבור נקי ובטוח…' };
+  } else if (current.includes('התקנת כלים') || current.includes('שחזור כלים') || current.includes('משיכת הקוד')) {
+    phase = { percent: 10, phase: 'preparing', message: 'הסוכן מתכונן — מכין את כלי ההורדה…' };
   } else {
-    phase = { percent: 12, phase: 'preparing', message: 'הסוכן מתכונן — מכין את הכלים שלו…' };
+    phase = { percent: 6, phase: 'preparing', message: 'הסוכן מתחיל לעבוד…' };
   }
-  memoSet(key, phase, 2000);
+  memoSet(key, phase, 1500);
   return phase;
 }
 
@@ -399,9 +410,10 @@ async function stateOf(env, tag) {
     };
   }
 
-  // הריצה הצליחה אבל הפרסום עוד רגע בדרך (מרוץ קצר בין הסיום ל-Release).
+  // הריצה הצליחה אבל הפרסום עוד רגע בדרך (מרוץ קצר בין הסיום ל-Release,
+  // או מעבר לניסיון אוטומטי חדש שטרם נראה ברשימה).
   const age = Date.now() - Date.parse(run.updated_at || run.created_at || 0);
-  if (age < 30000) {
+  if (age < 60000) {
     return {
       ok: true,
       state: 'running',

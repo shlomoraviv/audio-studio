@@ -38,14 +38,26 @@ esac
 
 PROXY="${GH_FETCH_PROXY:-socks5://127.0.0.1:40000}"
 POT="--extractor-args youtubepot-bgutilhttp:base_url=http://127.0.0.1:4416"
-ROUNDS="${GH_FETCH_ROUNDS:-8}"
+ROUNDS="${GH_FETCH_ROUNDS:-3}"
 WORKDIR="$(mktemp -d)"
 
-# לקוחות יוטיוב: web עם PO Token הוא המסלול הראשון (הוא היחיד שמקבל
-# לפעמים זרמים כשה-IP לא חסום), ואחריו ברירת המחדל. כשהחסימה היא לפי IP
-# ("Sign in to confirm you're not a bot") מפסיקים מיד ועוברים לכתובת חדשה
-# במקום לבזבז ניסיונות על לקוחות נוספים מאותו IP.
-CLIENTS=("web" "")
+# לקוחות יוטיוב: ברירת המחדל עובדת כמעט תמיד מכתובת WARP נקייה. שאר
+# הלקוחות הם גיבוי זול (כשנייה) אם ברירת המחדל לא מחזירה פורמט. כשהחסימה
+# היא לפי IP ("Sign in to confirm you're not a bot") מפסיקים מיד ועוברים
+# לכתובת WARP חדשה במקום לבזבז ניסיונות על לקוחות נוספים מאותו IP.
+CLIENTS=("" "web" "android_vr" "ios")
+
+# כתובות IP שבהן יוטיוב דחתה אותנו. rotation מנסה להשיג כתובת שלא ברשימה.
+SEEN_IPS="|"
+ip_seen() {
+  [ -n "$1" ] && case "$SEEN_IPS" in *"|$1|"*) return 0 ;; esac
+  return 1
+}
+mark_blocked() {
+  if [ -n "$1" ]; then
+    case "$SEEN_IPS" in *"|$1|"*) ;; *) SEEN_IPS="${SEEN_IPS}$1|" ;; esac
+  fi
+}
 
 mkdir -p "$OUTDIR"
 
@@ -88,57 +100,83 @@ proxy_ip() {
     | sed -n 's/^ip=//p' | head -1 || true
 }
 
+wait_proxy_ip() {
+  local tries="${1:-10}" delay="${2:-0.5}" i ip=""
+  for i in $(seq 1 "$tries"); do
+    sleep "$delay"
+    ip="$(proxy_ip)"
+    if [ -n "$ip" ]; then
+      printf '%s' "$ip"
+      return 0
+    fi
+  done
+  return 1
+}
+
+# מחליף זהות WARP ומעדיף כתובת יציאה חדשה שלא נחסמה עדיין.
+# מחזיר 0 אם יש פרוקסי חי (עדיף על IP חדש), 1 אם WARP לא זמין בכלל.
 rotate() {
   if ! command -v warp-cli >/dev/null 2>&1; then
     return 0
   fi
   local before after attempt i
   before="$(proxy_ip)"
-  # מסלול מהיר: rotate-keys מחליף את מפתח ה-WireGuard ומקבל כתובת יציאה
-  # חדשה תוך שניות, בלי למחוק את הרישום ובלי להפיל את השירות.
+
+  # מסלול מהיר: rotate-keys מחליף את מפתח ה-WireGuard תוך שניות. מנסים
+  # עד שלוש פעמים כדי לא להיתקע על אותו זוג כתובות שכבר נחסם.
   for attempt in 1 2 3; do
     warp-cli --accept-tos tunnel rotate-keys >/dev/null 2>&1 || true
     warp-cli --accept-tos connect >/dev/null 2>&1 || true
     after=""
-    for i in $(seq 1 12); do
+    for i in $(seq 1 8); do
       sleep 0.4
       after="$(proxy_ip)"
-      if [ -n "$after" ] && [ "$after" != "$before" ]; then
+      if [ -n "$after" ] && [ "$after" != "$before" ] && ! ip_seen "$after"; then
         echo "🔁 WARP: ${before:-?} → $after"
         return 0
       fi
     done
   done
-  # גיבוי: התחברות מחדש קצרה (ללא מחיקת רישום).
+
+  # רישום חדש לגמרי — זה מה שמשיג כתובת מכתובת אחרת כשה-rotate-keys תקוע.
+  # ממתינים קצת לפני כל רישום כדי לא לפגוע במכסת cloudflareclient API.
   for attempt in 1 2; do
+    sleep 1.5
     warp-cli --accept-tos disconnect >/dev/null 2>&1 || true
-    sleep 0.2
+    warp-cli --accept-tos registration delete >/dev/null 2>&1 || true
+    sleep 0.8
+    warp-cli --accept-tos registration new >/dev/null 2>&1 || true
+    warp-cli --accept-tos mode proxy >/dev/null 2>&1 || true
+    warp-cli --accept-tos proxy port 40000 >/dev/null 2>&1 || true
     warp-cli --accept-tos connect >/dev/null 2>&1 || true
-    after=""
-    for i in $(seq 1 10); do
-      sleep 0.4
-      after="$(proxy_ip)"
-      if [ -n "$after" ] && [ "$after" != "$before" ]; then
+    after="$(wait_proxy_ip 16 0.5 || true)"
+    if [ -n "$after" ] && ! ip_seen "$after"; then
+      echo "🔁 WARP: ${before:-?} → $after"
+      return 0
+    fi
+    if [ -z "$after" ]; then
+      warp-cli --accept-tos connect >/dev/null 2>&1 || true
+      after="$(wait_proxy_ip 10 0.5 || true)"
+      if [ -n "$after" ] && ! ip_seen "$after"; then
         echo "🔁 WARP: ${before:-?} → $after"
         return 0
       fi
-    done
+    fi
+    echo "⚠️  WARP עדיין על ${after:-?} — מנסה רישום חדש…"
   done
-  # מוצא אחרון: רישום חדש לגמרי.
-  warp-cli --accept-tos disconnect >/dev/null 2>&1 || true
-  warp-cli --accept-tos registration delete >/dev/null 2>&1 || true
-  sleep 0.3
-  warp-cli --accept-tos registration new >/dev/null 2>&1 || true
-  warp-cli --accept-tos mode proxy >/dev/null 2>&1 || true
-  warp-cli --accept-tos proxy port 40000 >/dev/null 2>&1 || true
-  warp-cli --accept-tos connect >/dev/null 2>&1 || true
-  after=""
-  for i in $(seq 1 12); do
-    sleep 0.5
-    after="$(proxy_ip)"
-    if [ -n "$after" ]; then break; fi
-  done
-  echo "🔁 WARP: ${before:-?} → ${after:-לא זמין}"
+
+  after="$(proxy_ip)"
+  if [ -n "$after" ] && ! ip_seen "$after"; then
+    echo "🔁 WARP: ${before:-?} → $after"
+    return 0
+  fi
+  if [ -n "$after" ]; then
+    # יש פרוקסי חי — המשך לנסות אתו; אולי יוטיוב תשתחרר בזמן הקרוב.
+    echo "🔁 WARP: ${before:-?} → $after"
+    return 0
+  fi
+  echo "❌ WARP: לא הצלחתי לקבל כתובת יציאה חדשה"
+  return 1
 }
 
 # קוקיז: הפתרון התקני של יט-דל כשהבקשה מגיעה מכתובת IP של שרת
@@ -180,9 +218,24 @@ LAST_ERR=""
 FOUND=""
 SUCCESS=0
 ATTEMPT_N=0
+WARP_DOWN=0
 
 for ROUND in $(seq 1 "$ROUNDS"); do
-  [ "$ROUND" -gt 1 ] && rotate
+  if [ "$ROUND" -gt 1 ]; then
+    if ! rotate; then WARP_DOWN=1; break; fi
+  fi
+  if ! command -v warp-cli >/dev/null 2>&1 || ! proxy_ip >/dev/null 2>&1 || [ -z "$(proxy_ip)" ]; then
+    # לפעמים החיבור נופל אחרי רישום חדש — מנסים reconnect קצר.
+    if command -v warp-cli >/dev/null 2>&1; then
+      warp-cli --accept-tos connect >/dev/null 2>&1 || true
+      wait_proxy_ip 10 0.5 >/dev/null || true
+    fi
+    if command -v warp-cli >/dev/null 2>&1 && [ -z "$(proxy_ip)" ]; then
+      echo "❌ WARP לא זמין — עוצר ומדווח כדי לנסות שוב במכונה חדשה"
+      WARP_DOWN=1
+      break
+    fi
+  fi
   echo ""
   echo "──── סבב $ROUND מתוך $ROUNDS"
 
@@ -244,8 +297,15 @@ for ROUND in $(seq 1 "$ROUNDS"); do
       echo "$LAST_ERR" | sed 's/^/       /'
       rm -f "$LOG"
       if printf '%s' "$LAST_ERR" | grep -qiE 'not a bot|LOGIN_REQUIRED|Sign in to confirm'; then
+        mark_blocked "$(proxy_ip)"
         echo "  🔁 יוטיוב חסמה את ה-IP — מחליף כתובת WARP מיד"
         break
+      fi
+      if printf '%s' "$LAST_ERR" | grep -qiE 'Connection refused|Unable to connect to proxy|proxy error|Tunnel connection failed|nodename nor servname|Network is unreachable'; then
+        echo "  ⚠️  פרוקסי WARP נופל — מנסה להתחבר מחדש"
+        warp-cli --accept-tos connect >/dev/null 2>&1 || true
+        wait_proxy_ip 10 0.5 >/dev/null || { WARP_DOWN=1; break 2; }
+        continue
       fi
       continue
     fi
@@ -274,6 +334,7 @@ for ROUND in $(seq 1 "$ROUNDS"); do
       echo "$LAST_ERR" | sed 's/^/       /'
       rm -f "$LOG"
       if [ "$RC" -eq 75 ]; then
+        mark_blocked "$(proxy_ip)"
         echo "  🔁 כתובת היציאה חסומה — עובר לסבב הבא עם WARP חדש"
         break
       fi
@@ -331,11 +392,14 @@ done
 # אם הסיבה היא דרישת האימות של יוטיוב מול כתובות IP של שרתים,
 # מחזירים הודעה שאפשר לפעול לפיה במקום סתם "נכשל".
 if [ -z "$FOUND" ] || [ "$SUCCESS" -ne 1 ]; then
+  if [ "$WARP_DOWN" -eq 1 ]; then
+    fail "החיבור ליוטיוב נפל באמצע (WARP לא היה זמין). מנסים שוב אוטומטית במכונה חדשה." "${LAST_ERR:-WARP down}"
+  fi
   if printf '%s' "$LAST_ERR" | grep -qiE \
       "not a bot|LOGIN_REQUIRED|Sign in to confirm|cookies"; then
-    fail "יוטיוב דחתה את כל הניסיונות האוטומטיים (בדיקת אנוש). זה קורה מדי פעם — לחצו על \"נסה שוב\" בעוד רגע." "$LAST_ERR"
+    fail "יוטיוב דחתה את כל הניסיונות האוטומטיים (בדיקת אנוש). מנסים שוב אוטומטית במכונה חדשה." "$LAST_ERR"
   fi
-  fail "כל שיטות החילוץ נכשלו מול יוטיוב." "$LAST_ERR"
+  fail "כל שיטות החילוץ נכשלו מול יוטיוב. מנסים שוב אוטומטית במכונה חדשה." "$LAST_ERR"
 fi
 
 if [ ! -s "$FOUND" ]; then

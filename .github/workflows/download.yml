@@ -46,9 +46,15 @@ on:
         required: false
         default: "720"
         type: string
+      attempt:
+        description: "ניסיון אוטומטי (1 = ניסיון ראשון)"
+        required: false
+        default: "1"
+        type: string
 
 permissions:
   contents: write
+  actions: write
 
 concurrency:
   group: audio-${{ inputs.tag }}
@@ -139,6 +145,21 @@ jobs:
             sudo systemctl daemon-reload || true
             sudo systemctl enable warp-svc >/dev/null 2>&1 || true
           fi
+
+          # אם המטמון היה פגום או חסר — מתקינים מחדש במקום להיכשל מיד.
+          if ! command -v ffmpeg >/dev/null 2>&1 || ! command -v warp-cli >/dev/null 2>&1 || ! command -v warp-svc >/dev/null 2>&1; then
+            echo "⚠️  הכלים חסרים — מתקין מחדש (גיבוי)"
+            curl -fsSL https://pkg.cloudflareclient.com/pubkey.gpg | sudo gpg --yes --dearmor -o /usr/share/keyrings/cloudflare-warp-archive-keyring.gpg || true
+            echo "deb [signed-by=/usr/share/keyrings/cloudflare-warp-archive-keyring.gpg] https://pkg.cloudflareclient.com/ $(lsb_release -cs) main" | sudo tee /etc/apt/sources.list.d/cloudflare-client.list >/dev/null
+            sudo apt-get update -qq || true
+            sudo apt-get install -y -qq --no-install-recommends ffmpeg cloudflare-mesh
+          fi
+          if [ ! -x "$TOOLS/venv/bin/yt-dlp" ]; then
+            echo "⚠️  סביבת yt-dlp חסרה — מתקין מחדש"
+            python3 -m venv "$TOOLS/venv"
+            "$TOOLS/venv/bin/pip" install --quiet --disable-pip-version-check --progress-bar off yt-dlp bgutil-ytdlp-pot-provider
+          fi
+
           sudo systemctl restart warp-svc || true
 
           export PATH="$TOOLS/venv/bin:$PATH"
@@ -205,8 +226,13 @@ jobs:
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           TAG: ${{ inputs.tag }}
+          URL: ${{ inputs.url }}
           FMT: ${{ inputs.audio_format }}
           QUALITY: ${{ inputs.audio_quality }}
+          MODE: ${{ inputs.mode }}
+          HEIGHT: ${{ inputs.video_height }}
+          ATTEMPT: ${{ inputs.attempt || '1' }}
+          MAX_ATTEMPTS: "3"
         run: |
           set -uo pipefail
           tag="aud-$TAG"
@@ -219,6 +245,9 @@ jobs:
           out = pathlib.Path("out")
           meta = out / "meta.json"
           err = out / "error.json"
+          attempt = max(1, int(str(os.environ.get("ATTEMPT", "1")).strip() or "1"))
+          max_attempts = max(1, int(str(os.environ.get("MAX_ATTEMPTS", "3")).strip() or "3"))
+          retry = False
           if meta.exists():
               data = json.loads(meta.read_text(encoding="utf-8"))
               summary = {
@@ -252,7 +281,7 @@ jobs:
                   summary = {
                       "ok": False,
                       "tag": os.environ.get("TAG", ""),
-                      "error": "הסוכן לא הפיק תוצאה.",
+                      "error": "הסוכן נכשל לפני שהתחיל להוריד.",
                       "detail": "",
                   }
                   (out / "error.json").write_text(
@@ -260,11 +289,48 @@ jobs:
                                  ensure_ascii=False),
                       encoding="utf-8",
                   )
+          # ניסיון חוזר אוטומטי על מכונה חדשה (IP חדש של WARP) כשמדובר בכשל
+          # זמני: בדיקת אנוש של יוטיוב, נפילת WARP/רשת או כשל בשלב ההכנה.
+          if not summary.get("ok") and attempt < max_attempts:
+              blob = (summary.get("error") or "") + " " + (summary.get("detail") or "")
+              always_retry = (
+                  not err.exists()
+                  or "מנסים שוב אוטומטית" in blob
+                  or "WARP" in blob
+                  or "not a bot" in blob.lower()
+                  or "Sign in to confirm" in blob
+                  or "LOGIN_REQUIRED" in blob
+                  or "Connection refused" in blob
+                  or "Unable to connect to proxy" in blob
+              )
+              if always_retry:
+                  retry = True
+                  summary["attempt"] = attempt + 1
+                  summary["retrying"] = True
           (out / "summary.json").write_text(
               json.dumps(summary, ensure_ascii=False), encoding="utf-8"
           )
+          (out / "retry").write_text("1" if retry else "0", encoding="utf-8")
           print("summary:", summary.get("ok"), summary.get("title") or summary.get("error"))
           PY
+
+          if [ -f out/retry ] && [ "$(cat out/retry)" = "1" ]; then
+            next=$((ATTEMPT + 1))
+            echo "♻️ ניסיון $ATTEMPT נכשל זמנית — מנסה שוב אוטומטית (ניסיון $next מתוך $MAX_ATTEMPTS) על מכונה חדשה…"
+            rm -f out/retry
+            if gh workflow run download.yml --ref main \
+              -f tag="$TAG" \
+              -f url="$URL" \
+              -f audio_format="$FMT" \
+              -f audio_quality="$QUALITY" \
+              -f mode="$MODE" \
+              -f video_height="$HEIGHT" \
+              -f attempt="$next"; then
+              exit 0
+            fi
+            echo "⚠️ השליחה לניסיון חוזר נכשלה — מפרסם את השגיאה"
+          fi
+          rm -f out/retry
 
           files=()
           if [ -f out/meta.json ]; then
