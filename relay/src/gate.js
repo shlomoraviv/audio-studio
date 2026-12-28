@@ -389,7 +389,7 @@ async function serveApp(request, env, url) {
     headers: {
       'content-type': MIME[ext] || 'application/octet-stream',
       'content-length': String(body.byteLength ?? body.length ?? 0),
-      'cache-control': isHtml ? 'no-store' : 'private, max-age=3600',
+      'cache-control': isHtml ? 'no-store' : 'no-cache',
       'x-content-type-options': 'nosniff',
       'x-frame-options': 'DENY',
       'referrer-policy': 'same-origin',

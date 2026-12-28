@@ -335,6 +335,13 @@ for ROUND in $(seq 1 "$ROUNDS"); do
         echo "  🔁 כתובת היציאה חסומה — עובר לסבב הבא עם WARP חדש"
         break
       fi
+      # 403 בזרם המדיה (למשל אחרי שמורידים מקטעים ואז נדחית בקשת המשך) הוא
+      # גם חסימת IP — אין טעם לבזבז ניסויים על לקוחות אחרים מאותה כתובת.
+      if printf '%s' "$LAST_ERR" | grep -qiE 'HTTP Error 403|403: Forbidden|⛔ HTTP 403|not a bot|LOGIN_REQUIRED|Sign in to confirm'; then
+        mark_blocked "$(proxy_ip)"
+        echo "  🔁 יוטיוב חסמה את כתובת היציאה (403) — מחליף WARP מיד"
+        break
+      fi
       continue
     fi
 
