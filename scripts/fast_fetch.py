@@ -202,6 +202,12 @@ def main():
     for entry in entries:
         if entry.get('fragments') and not entry.get('url'):
             raise Unsupported('פורמט מפוצל-JSON לא נתמך במסלול המהיר')
+        # HLS (m3u8) הוא רשימת מקטעים שהנגן/yt-dlp יודע לקרוא, לא קובץ מדיה.
+        # מחזירים 78 ומיד עוברים למסלול yt-dlp הרגיל במקום לנסות לפענח עם ffmpeg.
+        proto = str(entry.get('protocol') or '').lower()
+        url_path = str(entry.get('url') or '').lower().split('?', 1)[0]
+        if 'm3u8' in proto or url_path.endswith('.m3u8') or 'hls' in proto:
+            raise Unsupported('פורמט HLS — מטפל במסלול yt-dlp הרגיל')
 
     def get_size(entry):
         size = entry.get('filesize')

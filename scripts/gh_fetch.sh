@@ -123,12 +123,12 @@ rotate() {
   before="$(proxy_ip)"
 
   # מסלול מהיר: rotate-keys מחליף את מפתח ה-WireGuard תוך שניות. מנסים
-  # עד שלוש פעמים כדי לא להיתקע על אותו זוג כתובות שכבר נחסם.
-  for attempt in 1 2 3; do
+  # פעמיים בלבד ואם אותה כתובת חוזרת — עוברים לרישום חדש במקום לבזבז זמן.
+  for attempt in 1 2; do
     warp-cli --accept-tos tunnel rotate-keys >/dev/null 2>&1 || true
     warp-cli --accept-tos connect >/dev/null 2>&1 || true
     after=""
-    for i in $(seq 1 8); do
+    for i in $(seq 1 6); do
       sleep 0.4
       after="$(proxy_ip)"
       if [ -n "$after" ] && [ "$after" != "$before" ] && ! ip_seen "$after"; then
@@ -139,31 +139,28 @@ rotate() {
   done
 
   # רישום חדש לגמרי — זה מה שמשיג כתובת מכתובת אחרת כשה-rotate-keys תקוע.
-  # ממתינים קצת לפני כל רישום כדי לא לפגוע במכסת cloudflareclient API.
-  for attempt in 1 2; do
-    sleep 1.5
-    warp-cli --accept-tos disconnect >/dev/null 2>&1 || true
-    warp-cli --accept-tos registration delete >/dev/null 2>&1 || true
-    sleep 0.8
-    warp-cli --accept-tos registration new >/dev/null 2>&1 || true
-    warp-cli --accept-tos mode proxy >/dev/null 2>&1 || true
-    warp-cli --accept-tos proxy port 40000 >/dev/null 2>&1 || true
+  sleep 0.6
+  warp-cli --accept-tos disconnect >/dev/null 2>&1 || true
+  warp-cli --accept-tos registration delete >/dev/null 2>&1 || true
+  sleep 0.6
+  warp-cli --accept-tos registration new >/dev/null 2>&1 || true
+  warp-cli --accept-tos mode proxy >/dev/null 2>&1 || true
+  warp-cli --accept-tos proxy port 40000 >/dev/null 2>&1 || true
+  warp-cli --accept-tos connect >/dev/null 2>&1 || true
+  after="$(wait_proxy_ip 16 0.4 || true)"
+  if [ -n "$after" ] && ! ip_seen "$after"; then
+    echo "🔁 WARP: ${before:-?} → $after"
+    return 0
+  fi
+  if [ -z "$after" ]; then
     warp-cli --accept-tos connect >/dev/null 2>&1 || true
-    after="$(wait_proxy_ip 16 0.5 || true)"
+    after="$(wait_proxy_ip 10 0.4 || true)"
     if [ -n "$after" ] && ! ip_seen "$after"; then
       echo "🔁 WARP: ${before:-?} → $after"
       return 0
     fi
-    if [ -z "$after" ]; then
-      warp-cli --accept-tos connect >/dev/null 2>&1 || true
-      after="$(wait_proxy_ip 10 0.5 || true)"
-      if [ -n "$after" ] && ! ip_seen "$after"; then
-        echo "🔁 WARP: ${before:-?} → $after"
-        return 0
-      fi
-    fi
-    echo "⚠️  WARP עדיין על ${after:-?} — מנסה רישום חדש…"
-  done
+  fi
+  echo "⚠️  WARP עדיין על ${after:-?}"
 
   after="$(proxy_ip)"
   if [ -n "$after" ] && ! ip_seen "$after"; then
