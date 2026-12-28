@@ -55,13 +55,19 @@ jobs:
             echo "ROTATE $before -> $after"
           }
           OK=0
-          for round in 1 2 3 4 5; do
+          for round in 1 2 3 4 5 6; do
             [ "$round" -gt 1 ] && rotate
             echo "--- try $round ip=$(proxy_ip) ---"
-            if yt-dlp --no-warnings --no-playlist --skip-download -J               --proxy socks5://127.0.0.1:40000               --extractor-args 'youtubepot-bgutilhttp:base_url=http://127.0.0.1:4416'               --js-runtimes node               -f 'bv*[height<=720][ext=mp4]+ba[ext=m4a]/bv*[height<=720]+ba/b[height<=720]'               "$URL" > live.json 2>info.err; then OK=1; break; fi
-            tail -3 info.err || true
+            if ! yt-dlp --no-warnings --no-playlist --skip-download -J               --proxy socks5://127.0.0.1:40000               --extractor-args 'youtubepot-bgutilhttp:base_url=http://127.0.0.1:4416'               --js-runtimes node               -f 'bv*[height<=720][ext=mp4]+ba[ext=m4a]/bv*[height<=720]+ba/b[height<=720]'               "$URL" > live.json 2>info.err; then
+              tail -3 info.err || true
+              continue
+            fi
+            TEST_URL=$(python3 -c "import json; d=json.load(open('live.json')); r=d.get('requested_formats') or [d]; print(r[0].get('url',''))")
+            CODE=$(curl -s -o /dev/null -w '%{http_code}' -L --proxy socks5h://127.0.0.1:40000 -r 0-1048575 --max-time 20 "$TEST_URL" || true)
+            echo "media test code=$CODE"
+            if [ "$CODE" = "206" ]; then OK=1; break; fi
           done
-          [ "$OK" = 1 ] || { echo yt-dlp info failed; exit 0; }
+          [ "$OK" = 1 ] || { echo "no good WARP exit"; exit 0; }
           python3 .ci/probe.py
 
 
