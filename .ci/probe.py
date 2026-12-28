@@ -10,7 +10,7 @@ for i, f in enumerate(requested):
 
 print('WARP:', subprocess.run(['curl','-s','-m','10','-x','socks5h://127.0.0.1:40000','https://www.cloudflare.com/cdn-cgi/trace'], capture_output=True, text=True).stdout.replace('\n',' | '))
 
-def curl(url, rng, timeout=180):
+def curl(url, rng, timeout=60):
     cmd = ['curl', '-sS', '-L', '--proxy', 'socks5h://127.0.0.1:40000', '-r', rng,
            '--max-time', str(timeout), '-o', '/dev/null', '-w',
            '%{http_code} %{size_download} %{speed_download}', url]
@@ -19,28 +19,42 @@ def curl(url, rng, timeout=180):
     return {'out': r.stdout.strip(), 'err': r.stderr.strip()[:120], 'secs': round(time.time()-t0,2)}
 
 
-def download_parallel(url, size, n, timeout=180):
-    chunk = (size + n - 1) // n
-    def part(i):
-        a = i * chunk
+def download_fast(url, size, workers=16, chunk=8*1024*1024, timeout=90):
+    ranges = []
+    a = 0
+    while a < size:
         b = min(size - 1, a + chunk - 1)
-        if a > b: return None
-        rr = curl(url, f'{a}-{b}', timeout=timeout)
-        rr['i'] = i
+        ranges.append((a, b))
+        a = b + 1
+
+    def part(idx):
+        a, b = ranges[idx]
+        for attempt in range(4):
+            rr = curl(url, f'{a}-{b}', timeout=timeout)
+            code = rr['out'].split()[0] if rr['out'].split() else '?'
+            got = int((rr['out'].split() + ['0','0'])[1])
+            want = b - a + 1
+            if code == '206' and got == want:
+                rr['idx'] = idx
+                rr['ok'] = True
+                return rr
+            if attempt < 3:
+                time.sleep(0.4 * (attempt + 1))
+        rr['idx'] = idx
+        rr['ok'] = False
         rr['range'] = f'{a}-{b}'
         return rr
+
     t = time.time()
-    with concurrent.futures.ThreadPoolExecutor(max_workers=n) as ex:
-        rs = [r for r in ex.map(part, range(n)) if r]
+    with concurrent.futures.ThreadPoolExecutor(max_workers=workers) as ex:
+        rs = list(ex.map(part, range(len(ranges))))
     wall = round(time.time() - t, 2)
-    total = sum(int((r['out'].split() + ['0','0'])[1]) for r in rs)
-    codes = {}
-    for r in rs:
-        code = (r['out'].split() + ['?'])[0]
-        codes[code] = codes.get(code, 0) + 1
-    bad = [(r['i'], r['out'], r['err']) for r in rs if r['out'].split()[0] != '206']
-    print(f'PARALLEL n={n} chunk={chunk} wall={wall}s bytes={total} codes={codes} rate={total/1048576/wall:.1f}MB/s', flush=True)
-    if bad: print('  bad:', bad[:12])
+    total = sum(int((r['out'].split() + ['0','0'])[1]) for r in rs if r.get('ok'))
+    bad = [(r.get('idx'), r.get('range'), r['out'], r['err']) for r in rs if not r.get('ok')]
+    print(f'FAST workers={workers} chunk={chunk//1048576}MB parts={len(ranges)} wall={wall}s bytes={total}/{size} rate={total/1048576/wall:.1f}MB/s bad={len(bad)}', flush=True)
+    if bad:
+        print('  bad sample:', bad[:10], flush=True)
+    return bad
 
 
 if requested:
@@ -49,11 +63,10 @@ if requested:
     size = int(v.get('filesize') or 0)
     if u and size:
         print('SIZE', size, flush=True)
-        for n in (48, 96):
-            download_parallel(u, size, n)
+        download_fast(u, size)
     if len(requested) > 1:
         a = requested[1]
         au, asz = a.get('url'), int(a.get('filesize') or 0)
         if au and asz:
             print('AUDIO SIZE', asz, flush=True)
-            download_parallel(au, asz, 32)
+            download_fast(au, asz, workers=16, chunk=8*1024*1024)
